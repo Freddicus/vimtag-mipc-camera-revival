@@ -399,13 +399,13 @@ function curPos() {
   const el = vid();
   if (!el || el.readyState < 2 || el.paused) return rec.pos ?? rec.start;
   if (rec.t0 == null) rec.t0 = el.currentTime;        // first frame of this stream = segment start
-  return rec.start + Math.max(0, el.currentTime - rec.t0) * 1000;
+  return rec.last = rec.start + Math.max(0, el.currentTime - rec.t0) * 1000;
 }
 
 async function recPlay(t) {
   if (rec.busy) return; rec.busy = true;
   t = Math.round(t);
-  rec.paused = false; rec.pos = t; rec.start = null; rec.t0 = null;
+  rec.paused = false; rec.pos = t; rec.start = null; rec.t0 = null; rec.last = null;
   ppIcon(false);
   try {
     const r = await api('/api/rec/play', { t });
@@ -533,6 +533,7 @@ async function setView(view) {
   const on = view === 'rec';
   if (on === rec.on) return;
   rec.on = on; document.body.classList.toggle('rec-mode', on); livePaused = false;
+  v.mode = on ? 'mse' : 'webrtc,mse';
   v.background = on || inPip();                                        // never let the player auto-restart a recording on its own
   if (!on) { rec.pos = curPos(); setStream(src); return; }
   setStream('');
@@ -623,6 +624,12 @@ setInterval(syncMedia, 1000);
 const hooked = new WeakSet();
 setInterval(() => {
   const el = vid(); if (!el || hooked.has(el)) return; hooked.add(el);
+  el.addEventListener('emptied', () => { lastSwitch = Date.now(); });
+  el.addEventListener('loadstart', () => {
+    lastSwitch = Date.now(); mediaKey = ''; lastPos = 0;
+    if (rec.on && rec.start != null && rec.last != null) { rec.start = rec.last; rec.t0 = null; }
+  });
+  el.addEventListener('playing', () => { mediaKey = ''; lastPos = 0; syncMedia(); });
   el.addEventListener('pause', () => { if (!document.hidden && Date.now() - lastSwitch > 1500 && (v.ws || v.pc)) userPause(); });
   el.addEventListener('play', () => { if (Date.now() - lastSwitch > 1500 && (rec.on ? rec.paused : livePaused)) userPlay(); });
   const pipChanged = () => { v.background = rec.on || inPip(); $('pip').classList.toggle('on', inPip()); };

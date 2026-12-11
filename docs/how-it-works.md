@@ -147,6 +147,12 @@ The OS only shows Now Playing for media that plays **with sound**, so turn Sound
 Pausing or playing from the OS (the iPhone's full-screen player, picture in picture) acts on the `<video>` element
 directly. The page listens for those events and treats them like its own buttons.
 
+go2rtc's player starts on MSE and, when WebRTC connects, swaps the same `<video>` element's source in place. That
+resets the element (its time goes back to 0, and a browser may fire `pause`). The page treats the swap as a stream
+switch rather than a pause, re-sends the Now Playing information once the new source plays, and carries the
+playback position across. Recordings play over MSE only: there's no swap, and the extra second of delay doesn't
+matter for playback.
+
 ## Settings
 
 `mipc-cam serve` exposes only a whitelist: day/night mode, brightness, contrast, saturation, sharpness, flip,
