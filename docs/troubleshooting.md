@@ -42,6 +42,6 @@ sudo -u mipccam mipc-cam day 2026-12-11         # recorded spans that day
 
 ## Picture in picture or Now Playing doesn't appear
 
-- Now Playing needs **sound on**. That's the operating system's rule, not the page's.
-- Firefox doesn't support the picture-in-picture API that the button uses, so the button is hidden there. Firefox
-  shows its own picture-in-picture toggle on the video instead.
+- Now Playing needs the sound on: unmute with the player's own speaker button. That's the operating system's rule,
+  not the page's.
+- Picture in picture is in the player's own controls (Safari, Chrome, Edge) or its floating toggle (Firefox).

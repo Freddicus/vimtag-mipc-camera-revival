@@ -181,9 +181,7 @@
           <input type="radio" name="q" id="q-hd" value="camera"><label for="q-hd">HD <small>15 fps</small></label>
           <input type="radio" name="q" id="q-sd" value="camera_sub"><label for="q-sd">SD <small>5 fps</small></label>
         </div>
-        <button id="snd">Sound off</button>
         <button id="snap">Snapshot</button>
-        <button id="pip" hidden>Picture in picture</button>
       </div>
       </div>
       <div class="pad live-only" aria-label="Pan and tilt (arrow keys work too)">
@@ -304,11 +302,6 @@ document.querySelectorAll('input[name=q]').forEach(r => {
 });
 play();
 
-$('snd').addEventListener('click', () => {
-  const el = vid(); if (!el) return;
-  el.muted = !el.muted; if (!el.muted) el.play().catch(() => {});
-  $('snd').textContent = el.muted ? 'Sound off' : 'Sound on';
-});
 $('snap').addEventListener('click', async () => {
   try {
     const r = await fetch('/cam/api/frame.jpeg?src=' + (rec.on && cur ? cur : 'camera'), { cache: 'no-store' }); if (!r.ok) throw 0;
@@ -585,7 +578,7 @@ document.addEventListener('visibilitychange', () => {       // hidden tab: stop 
 // ---------- OS media controls ----------
 // Media Session = what the OS shows as "Now Playing": iOS/iPadOS lock screen + Control Center, macOS Control
 // Center + media keys, AirPods, Chrome/Edge's media hub, and the skip buttons in Safari's picture-in-picture
-// window. The OS only shows it while video with sound is playing (so: Sound on). Live: play/pause.
+// window. The OS only shows it while video with sound is playing (unmuted in the player). Live: play/pause.
 // Recordings: play/pause, ±skip, and a scrubber across the day (position = time of day).
 const ms = 'mediaSession' in navigator ? navigator.mediaSession : null;
 function userPause() {
@@ -645,23 +638,19 @@ setInterval(() => {
   el.addEventListener('playing', () => { mediaKey = ''; lastPos = 0; syncMedia(); });
   el.addEventListener('pause', () => { if (!document.hidden && Date.now() - lastSwitch > 1500 && (v.ws || v.pc)) userPause(); });
   el.addEventListener('play', () => { if (Date.now() - lastSwitch > 1500 && (rec.on ? rec.paused : livePaused)) userPlay(); });
-  const pipChanged = () => { v.background = rec.on || inPip(); $('pip').classList.toggle('on', inPip()); };
+  // Picture in picture now comes from the native controls. Keep streaming while the page is hidden behind it, and cancel
+  // a hang-up go2rtc may already have scheduled if the page was hidden a moment before the PiP event arrived.
+  const pipChanged = () => {
+    v.background = rec.on || inPip();
+    if (inPip() && v.disconnectTID) { clearTimeout(v.disconnectTID); v.disconnectTID = 0; }
+  };
   el.addEventListener('enterpictureinpicture', pipChanged); el.addEventListener('leavepictureinpicture', pipChanged);
   el.addEventListener('webkitpresentationmodechanged', pipChanged);
-  $('pip').hidden = !(document.pictureInPictureEnabled || el.webkitSupportsPresentationMode?.('picture-in-picture'));
 }, 500);
 function inPip() {
   const el = vid();
   return !!el && (document.pictureInPictureElement === el || el.webkitPresentationMode === 'picture-in-picture');
 }
-// Picture in picture: the camera floats over other apps; the player must not hang up when the page is hidden.
-$('pip').addEventListener('click', async () => {
-  const el = vid(); if (!el) return;
-  try {
-    if (inPip()) { if (document.exitPictureInPicture) await document.exitPictureInPicture(); else el.webkitSetPresentationMode('inline'); }
-    else { v.background = true; if (el.requestPictureInPicture) await el.requestPictureInPicture(); else el.webkitSetPresentationMode('picture-in-picture'); }
-  } catch (e) { toast('Picture in picture not available', true); }
-});
 
 // ---------- a real timeline in the OS's own player ----------
 // go2rtc's player marks its MSE stream endless (duration = Infinity), so Safari's native player shows LIVE. For a

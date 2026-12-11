@@ -141,7 +141,7 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
   and, in Recordings, a scrubber across the day. ← and → skip 30 seconds, Space pauses, F goes full screen.
 - **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
   faster than real time, so a minute takes about 15 seconds.
-- Turn **Sound on** and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
+- Unmute with the player's speaker button and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
   time-of-day scrubber (recordings).
 - If playback catches up with the present, the page switches to live.
 

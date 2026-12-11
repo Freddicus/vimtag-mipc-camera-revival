@@ -142,13 +142,14 @@ The page uses the [Media Session API](https://developer.mozilla.org/docs/Web/API
 
 iOS, iPadOS and macOS show these as Now Playing on the lock screen and in Control Center, on media keys and
 AirPods, and as skip buttons in Safari's picture-in-picture window. Chrome and Edge show them in their media hub.
-The OS only shows Now Playing for media that plays **with sound**, so turn Sound on.
+The OS only shows Now Playing for media that plays **with sound**, so unmute in the player.
 
 Pausing or playing from the OS (the iPhone's full-screen player, picture in picture) acts on the `<video>` element
 directly. The page listens for those events and treats them like its own buttons.
 
 Nothing of the page's sits over the video. The pan/tilt pad and the other buttons are below it, and the video uses
-the browser's own controls: play/pause, sound, picture in picture and full screen. Full screen is the video
+the browser's own controls: play/pause, sound, picture in picture and full screen. The page has no buttons of its
+own for those, so the two can never disagree. Full screen is the video
 element's own (on iPhone and iPad, iOS's player via `webkitEnterFullscreen`), so the OS's native experience works
 as it does on any video site. Custom controls laid over a video, or a full-screen container holding them, get in
 the way of that.
