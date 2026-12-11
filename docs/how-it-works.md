@@ -152,6 +152,12 @@ controls, AirPlay and picture in picture, as on most video sites. The page's pad
 Elsewhere, full screen keeps the page's controls. Add `?bare` to the address for no overlays at all, just the
 browser's own video controls.
 
+go2rtc's player marks its MSE stream as endless, so iOS's player shows **LIVE** even for a recording. For
+recordings, the page wraps `MediaSource.addSourceBuffer`: it sets the stream's duration to one day (86,400 s) and
+shifts its timestamps (`timestampOffset`) so the position is the time of day. iOS's full-screen player, picture in
+picture and the lock screen then show a scrubber across the day. A seek to a time that isn't loaded yet becomes a
+new request to the camera for that time.
+
 go2rtc's player starts on MSE and, when WebRTC connects, swaps the same `<video>` element's source in place. That
 resets the element (its time goes back to 0, and a browser may fire `pause`). The page treats the swap as a stream
 switch rather than a pause, re-sends the Now Playing information once the new source plays, and carries the

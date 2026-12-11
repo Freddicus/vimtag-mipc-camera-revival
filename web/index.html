@@ -259,7 +259,8 @@
 import '/cam/video-stream.js';
 const $ = id => document.getElementById(id);
 if (new URLSearchParams(location.search).has('bare')) document.documentElement.classList.add('bare');
-if (new URLSearchParams(location.search).has('debug')) {   // ?debug: show script errors on the page
+if (new URLSearchParams(location.search).has('debug')) {
+  document.documentElement.dataset.debug = '1';   // ?debug: show script errors on the page
   const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
   addEventListener('error', e => show('error: ' + e.message + ' @' + e.lineno));
   addEventListener('unhandledrejection', e => show('rejection: ' + (e.reason?.stack || e.reason)));
@@ -358,6 +359,7 @@ async function stats() {
     parts.push('buffer ' + Math.max(0, Math.round(1000 * (el.buffered.end(el.buffered.length - 1) - el.currentTime))) + ' ms');
     last = null;
   }
+  if (document.documentElement.dataset.debug) parts.push(`t=${el.currentTime.toFixed(1)} dur=${el.duration} buf=${el.buffered.length ? el.buffered.start(0).toFixed(1) + '-' + el.buffered.end(el.buffered.length - 1).toFixed(1) : '-'}`);
   $('stats').textContent = parts.join(' · ');
 }
 setInterval(stats, 1000);
@@ -631,6 +633,7 @@ const hooked = new WeakSet();
 setInterval(() => {
   const el = vid(); if (!el || hooked.has(el)) return; hooked.add(el);
   el.addEventListener('emptied', () => { lastSwitch = Date.now(); });
+  el.addEventListener('seeking', () => onNativeSeek(el));
   el.addEventListener('loadstart', () => {
     lastSwitch = Date.now(); mediaKey = ''; lastPos = 0;
     if (rec.on && rec.start != null && rec.last != null) { rec.start = rec.last; rec.t0 = null; }
@@ -655,6 +658,30 @@ $('pip').addEventListener('click', async () => {
     else { v.background = true; if (el.requestPictureInPicture) await el.requestPictureInPicture(); else el.webkitSetPresentationMode('picture-in-picture'); }
   } catch (e) { toast('Picture in picture not available', true); }
 });
+
+// ---------- a real timeline in the OS's own player ----------
+// go2rtc's player marks its MSE stream endless (duration = Infinity), so Safari's native player shows LIVE. For a
+// recording, make it one day long instead and shift its timestamps to the time of day: iOS's full-screen player,
+// picture in picture and the lock screen then show a scrubber across the day. Seeks they make outside what's
+// loaded are turned into a new request to the camera (below).
+const msDuration = Object.getOwnPropertyDescriptor(MediaSource.prototype, 'duration');
+const addSB = MediaSource.prototype.addSourceBuffer;          // ManagedMediaSource (iOS) inherits it
+MediaSource.prototype.addSourceBuffer = function (type) {
+  const sb = addSB.call(this, type);
+  if (rec.on && rec.start != null && rec.day != null) {
+    try { sb.timestampOffset = (rec.start - rec.day * 1000) / 1000; } catch (e) {}
+    Object.defineProperty(this, 'duration', { configurable: true, get() { return msDuration.get.call(this); },
+      set(d) { msDuration.set.call(this, d === Infinity ? 86400 : d); } });
+    try { msDuration.set.call(this, 86400); } catch (e) {}
+  }
+  return sb;
+};
+function onNativeSeek(el) {
+  if (!rec.on || rec.busy || !(el.duration > 0 && el.duration < Infinity)) return;
+  const t = el.currentTime, b = el.buffered;
+  for (let i = 0; i < b.length; i++) if (t >= b.start(i) && t <= b.end(i)) return;   // already loaded: just play it
+  recPlay(rec.day * 1000 + t * 1000);
+}
 
 if (location.hash === '#recordings') { $('view-rec').checked = true; setView('rec'); }
 
