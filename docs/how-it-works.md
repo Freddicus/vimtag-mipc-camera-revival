@@ -147,10 +147,11 @@ The OS only shows Now Playing for media that plays **with sound**, so turn Sound
 Pausing or playing from the OS (the iPhone's full-screen player, picture in picture) acts on the `<video>` element
 directly. The page listens for those events and treats them like its own buttons.
 
-On iPhone and iPad, the full-screen button hands the video to iOS's own player (`webkitEnterFullscreen`): Apple's
-controls, AirPlay and picture in picture, as on most video sites. The page's pad and buttons stay on the page.
-Elsewhere, full screen keeps the page's controls. Add `?bare` to the address for no overlays at all, just the
-browser's own video controls.
+Nothing of the page's sits over the video. The pan/tilt pad and the other buttons are below it, and the video uses
+the browser's own controls: play/pause, sound, picture in picture and full screen. Full screen is the video
+element's own (on iPhone and iPad, iOS's player via `webkitEnterFullscreen`), so the OS's native experience works
+as it does on any video site. Custom controls laid over a video, or a full-screen container holding them, get in
+the way of that.
 
 go2rtc's player marks its MSE stream as endless, so iOS's player shows **LIVE** even for a recording. For
 recordings, the page wraps `MediaSource.addSourceBuffer`: it sets the stream's duration to one day (86,400 s) and

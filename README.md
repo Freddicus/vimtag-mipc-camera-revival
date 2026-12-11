@@ -133,11 +133,12 @@ to its card and overwrites the oldest when it's full. At about 9 MB a minute (10
 
 ## Using it
 
-Open the page. **Live** shows the camera with the pan/tilt pad. **Recordings** starts playing the last minute.
+Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Recordings** starts playing the last minute.
 
 - Tap or drag on the **day** bar to jump to a time, and the **hour** bar for precision. Blue is recorded, and the
   hatched area is the future.
-- **−30s / pause / +30s** sit on the video, so they're there in full screen too. ← and → skip, Space pauses.
+- Nothing of the page's sits over the video: it uses the browser's own player controls, including full screen
+  and, in Recordings, a scrubber across the day. ← and → skip 30 seconds, Space pauses, F goes full screen.
 - **⬇ Save** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
   faster than real time, so a minute takes about 15 seconds.
 - Turn **Sound on** and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a

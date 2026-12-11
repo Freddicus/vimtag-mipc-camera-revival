@@ -34,12 +34,15 @@
   video-stream video { object-fit: contain; background: #000; }
   video-stream .info, video-stream .mode, video-stream .status { display: none; }   /* player's own RTC/MSE label: the chip shows it */
   .vwrap { position: relative; }
-  .fsbtn { position: absolute; top: 10px; right: 10px; width: 42px; height: 42px; min-height: 0; padding: 0;
-    display: grid; place-items: center; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3); color: #fff; }
-  .fsbtn:hover { background: rgba(0,0,0,.75); }
   .stats { position: absolute; left: 10px; bottom: 10px; padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,.6);
     color: #cbd5e1; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
-  .pad { position: absolute; right: 12px; bottom: 12px; display: grid; gap: 5px;
+  .under { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 8px; }
+  .under .stats { position: static; background: none; padding: 2px; color: var(--muted); }
+  .under .left { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .under .tools { margin: 0; }
+  .tools label { white-space: nowrap; }
+  @media (max-width: 640px) { .under { flex-direction: column; align-items: stretch; } .under .pad { margin: 0 auto; } }
+  .pad { margin-left: auto; display: grid; gap: 5px;
     grid-template-columns: repeat(3, 48px); grid-template-rows: repeat(3, 48px); }
   .pad button { padding: 0; min-height: 0; font-size: 19px; touch-action: none; user-select: none; -webkit-user-select: none;
     -webkit-touch-callout: none; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3); }
@@ -84,7 +87,6 @@
     background: #0b1220; border: 1px solid var(--line); padding: 9px 14px; border-radius: 10px; font-size: 14px;
     opacity: 0; transition: opacity .2s; pointer-events: none; }
   .toast.show { opacity: 1; } .toast.err { border-color: var(--bad); color: #fecaca; }
-  .bare .stage .pad, .bare .stage .pbar, .bare .stage .fsbtn, .bare .stats { display: none !important; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
   /* ---------- recordings ---------- */
@@ -101,11 +103,6 @@
   .clock b { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
   .clock span { color: var(--muted); font-size: 13px; }
   .btns { display: flex; gap: 8px; align-items: center; }
-  .pbar { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; }
-  .pbar button { min-height: 44px; min-width: 58px; padding: 0 12px; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3);
-    color: #fff; display: grid; place-items: center; }
-  .pbar button:hover { background: rgba(0,0,0,.75); }
-  @media (max-width: 520px) { .pbar { right: 8px; bottom: 8px; } .pbar button { min-height: 38px; min-width: 48px; padding: 0 8px; } }
   details.dl { position: relative; }
   details.dl summary { list-style: none; font-weight: 600; background: var(--card); border: 1px solid var(--line);
     border-radius: 10px; padding: 9px 14px; min-height: 42px; cursor: pointer; display: flex; align-items: center; }
@@ -152,23 +149,27 @@
     <div class="vwrap">
     <div class="stage" id="stage">
       <video-stream id="v"></video-stream>
-      <button class="fsbtn" id="fs" aria-label="Full screen" title="Full screen (F or double-click)">
-        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2"
-          stroke-linecap="round" stroke-linejoin="round"><path id="fs-ico" d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
-      </button>
-      <div class="pad" aria-label="Pan and tilt (arrow keys work too)">
+    </div>
+    <div class="under">
+      <div class="left">
+        <div class="stats" id="stats" aria-live="off"></div>
+      <div class="tools">
+        <div class="seg live-only" role="radiogroup" aria-label="Stream quality">
+          <input type="radio" name="q" id="q-hd" value="camera"><label for="q-hd">HD · 15 fps</label>
+          <input type="radio" name="q" id="q-sd" value="camera_sub"><label for="q-sd">SD · 5 fps</label>
+        </div>
+        <button id="snd">🔇 Sound off</button>
+        <button id="snap">📷 Snapshot</button>
+        <button id="pip" hidden>⧉ Picture in picture</button>
+      </div>
+      </div>
+      <div class="pad live-only" aria-label="Pan and tilt (arrow keys work too)">
         <button class="up" data-d="up" aria-label="Tilt up">▲</button>
         <button class="left" data-d="left" aria-label="Pan left">◀</button>
         <button class="right" data-d="right" aria-label="Pan right">▶</button>
         <button class="down" data-d="down" aria-label="Tilt down">▼</button>
       </div>
-      <div class="pbar rec-only" aria-label="Playback">
-        <button id="rec-back" aria-label="Back 30 seconds">−30s</button>
-        <button id="rec-pp" aria-label="Pause"></button>
-        <button id="rec-fwd" aria-label="Forward 30 seconds">+30s</button>
-      </div>
     </div>
-    <div class="stats" id="stats" aria-live="off"></div>
     </div>
     <section class="rec rec-only" id="rec" aria-label="Recordings on the camera's SD card">
       <div class="days" id="days" aria-label="Day"></div>
@@ -196,15 +197,6 @@
       </div>
       <p class="rec-note" id="rec-note">Recordings come straight off the camera's own SD card (set it to record continuously).</p>
     </section>
-    <div class="tools">
-      <div class="seg live-only" role="radiogroup" aria-label="Stream quality">
-        <input type="radio" name="q" id="q-hd" value="camera"><label for="q-hd">HD · 15 fps</label>
-        <input type="radio" name="q" id="q-sd" value="camera_sub"><label for="q-sd">SD · 5 fps</label>
-      </div>
-      <button id="snd">🔇 Sound off</button>
-      <button id="snap">📷 Snapshot</button>
-      <button id="pip" hidden>⧉ Picture in picture</button>
-    </div>
   </main>
 
   <aside class="side">
@@ -258,7 +250,6 @@
 <script type="module">
 import '/cam/video-stream.js';
 const $ = id => document.getElementById(id);
-if (new URLSearchParams(location.search).has('bare')) document.documentElement.classList.add('bare');
 if (new URLSearchParams(location.search).has('debug')) {
   document.documentElement.dataset.debug = '1';   // ?debug: show script errors on the page
   const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
@@ -311,29 +302,21 @@ const fsEl = () => document.fullscreenElement || document.webkitFullscreenElemen
 // Now Playing), like most video sites do. Our pad and buttons stay on the page, not over iOS's player.
 const appleTouch = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function toggleFs() {
-  if (appleTouch && vid()?.webkitEnterFullscreen) { vid().controls = true; return vid().webkitEnterFullscreen(); }
+  const el = vid(); if (!el) return;
+  if (appleTouch && el.webkitEnterFullscreen) return el.webkitEnterFullscreen();
   if (fsEl()) return (document.exitFullscreen || document.webkitExitFullscreen).call(document);
-  if (stage.requestFullscreen) stage.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
-  else if (stage.webkitRequestFullscreen) stage.webkitRequestFullscreen();
-  else if (vid()?.webkitEnterFullscreen) vid().webkitEnterFullscreen();
+  if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+  else if (el.webkitEnterFullscreen) el.webkitEnterFullscreen();
 }
-function showFs() {
-  const on = !!fsEl();
-  $('fs-ico').setAttribute('d', on ? 'M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5' : 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5');
-  $('fs').setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
-}
-$('fs').addEventListener('click', toggleFs);
-stage.addEventListener('dblclick', e => { if (!e.target.closest('.pad, .fsbtn')) toggleFs(); });
 addEventListener('keydown', e => { if ((e.key === 'f' || e.key === 'F') && !e.target.matches('input, textarea')) toggleFs(); });
-document.addEventListener('fullscreenchange', showFs);
-document.addEventListener('webkitfullscreenchange', showFs);
 
 // live badge + transport + stats (the "technical goodies")
 let last = null;
 const fmt = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
 async function stats() {
   const el = vid(); if (!el) return;
-  el.controls = !!el.webkitDisplayingFullscreen || document.documentElement.classList.contains('bare');   // ?bare: browser's own controls
+  el.controls = true;                                 // the browser's/OS's own controls; nothing of ours over the video
   const live = !el.paused && el.readyState >= 2;
   $('live').textContent = rec.on ? (rec.paused ? 'PAUSED' : live ? 'PLAYBACK' : 'Loading') : livePaused ? 'PAUSED' : live ? 'LIVE' : 'Connecting';
   $('live').classList.toggle('live', live && !rec.on); $('live').classList.toggle('pb', rec.on);
@@ -431,16 +414,14 @@ function togglePause() {
   rec.pos = curPos(); rec.paused = true; setStream('');
   ppIcon(true);
 }
-function ppIcon(paused) {
+function ppIcon(paused) { if (!$('rec-pp')) return;
   $('rec-pp').innerHTML = paused ? '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/></svg>'
     : '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 4.5h3.5v15H7zM13.5 4.5H17v15h-3.5z" fill="currentColor"/></svg>';
   $('rec-pp').setAttribute('aria-label', paused ? 'Play' : 'Pause');
 }
 ppIcon(false);
 const skip = s => { const p = curPos(); if (p != null) recPlay(p + s * 1000); };
-$('rec-pp').addEventListener('click', togglePause);
-$('rec-back').addEventListener('click', () => skip(-30));
-$('rec-fwd').addEventListener('click', () => skip(30));
+
 document.querySelectorAll('.menu button').forEach(b => b.addEventListener('click', () => {
   $('dl').open = false;
   const p = curPos(); if (p == null) return;
