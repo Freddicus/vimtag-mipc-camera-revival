@@ -115,7 +115,7 @@ sudo systemctl enable --now mipc-cam go2rtc
 
 ```sh
 sudo mkdir -p /var/www/mipc-cam
-sudo cp web/index.html /var/www/mipc-cam/
+sudo cp web/index.html web/archivo.woff2 /var/www/mipc-cam/
 sudo cp config/nginx/mipc-cam.conf /etc/nginx/sites-available/     # set your host name, cert and LAN ranges
 sudo ln -s ../sites-available/mipc-cam.conf /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
@@ -139,7 +139,7 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
   hatched area is the future.
 - Nothing of the page's sits over the video: it uses the browser's own player controls, including full screen
   and, in Recordings, a scrubber across the day. ← and → skip 30 seconds, Space pauses, F goes full screen.
-- **⬇ Save** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
+- **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
   faster than real time, so a minute takes about 15 seconds.
 - Turn **Sound on** and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
   time-of-day scrubber (recordings).
