@@ -645,18 +645,29 @@ $('pip').addEventListener('click', async () => {
 // recording, make it one day long instead and shift its timestamps to the time of day: iOS's full-screen player,
 // picture in picture and the lock screen then show a scrubber across the day. Seeks they make outside what's
 // loaded are turned into a new request to the camera (below).
-const msDuration = Object.getOwnPropertyDescriptor(MediaSource.prototype, 'duration');
-const addSB = MediaSource.prototype.addSourceBuffer;          // ManagedMediaSource (iOS) inherits it
-MediaSource.prototype.addSourceBuffer = function (type) {
-  const sb = addSB.call(this, type);
-  if (rec.on && rec.start != null && rec.day != null) {
-    try { sb.timestampOffset = (rec.start - rec.day * 1000) / 1000; } catch (e) {}
-    Object.defineProperty(this, 'duration', { configurable: true, get() { return msDuration.get.call(this); },
-      set(d) { msDuration.set.call(this, d === Infinity ? 86400 : d); } });
-    try { msDuration.set.call(this, 86400); } catch (e) {}
+// iPhone Safari has only ManagedMediaSource (no MediaSource); iPad/Mac have both, sharing one prototype. Patch the
+// prototype that actually owns addSourceBuffer/duration, once, and never let this break the rest of the page.
+try {
+  const owner = (proto, key) => { for (let o = proto; o; o = Object.getPrototypeOf(o)) if (Object.hasOwn(o, key)) return o; };
+  const done = new Set();
+  for (const MS of [window.ManagedMediaSource, window.MediaSource]) {
+    if (!MS) continue;
+    const pa = owner(MS.prototype, 'addSourceBuffer'), pd = owner(MS.prototype, 'duration');
+    if (!pa || !pd || done.has(pa)) continue;
+    done.add(pa);
+    const addSB = pa.addSourceBuffer, dur = Object.getOwnPropertyDescriptor(pd, 'duration');
+    pa.addSourceBuffer = function (type) {
+      const sb = addSB.call(this, type);
+      if (rec.on && rec.start != null && rec.day != null) {
+        try { sb.timestampOffset = (rec.start - rec.day * 1000) / 1000; } catch (e) {}
+        Object.defineProperty(this, 'duration', { configurable: true, get() { return dur.get.call(this); },
+          set(d) { dur.set.call(this, d === Infinity ? 86400 : d); } });
+        try { dur.set.call(this, 86400); } catch (e) {}
+      }
+      return sb;
+    };
   }
-  return sb;
-};
+} catch (e) { console.warn('day timeline hook', e); }
 function onNativeSeek(el) {
   if (!rec.on || rec.busy || !(el.duration > 0 && el.duration < Infinity)) return;
   const t = el.currentTime, b = el.buffered;
