@@ -84,6 +84,7 @@
     background: #0b1220; border: 1px solid var(--line); padding: 9px 14px; border-radius: 10px; font-size: 14px;
     opacity: 0; transition: opacity .2s; pointer-events: none; }
   .toast.show { opacity: 1; } .toast.err { border-color: var(--bad); color: #fecaca; }
+  .bare .stage .pad, .bare .stage .pbar, .bare .stage .fsbtn, .bare .stats { display: none !important; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
   /* ---------- recordings ---------- */
@@ -257,6 +258,7 @@
 <script type="module">
 import '/cam/video-stream.js';
 const $ = id => document.getElementById(id);
+if (new URLSearchParams(location.search).has('bare')) document.documentElement.classList.add('bare');
 if (new URLSearchParams(location.search).has('debug')) {   // ?debug: show script errors on the page
   const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
   addEventListener('error', e => show('error: ' + e.message + ' @' + e.lineno));
@@ -304,7 +306,11 @@ $('snap').addEventListener('click', async () => {
 // prefix; iPhone Safari only allows its native video player (no pad there).
 const stage = $('stage');
 const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
+// iPhone/iPad: hand the video to iOS's own player in full screen (Apple's controls, AirPlay, picture in picture,
+// Now Playing), like most video sites do. Our pad and buttons stay on the page, not over iOS's player.
+const appleTouch = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 function toggleFs() {
+  if (appleTouch && vid()?.webkitEnterFullscreen) { vid().controls = true; return vid().webkitEnterFullscreen(); }
   if (fsEl()) return (document.exitFullscreen || document.webkitExitFullscreen).call(document);
   if (stage.requestFullscreen) stage.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
   else if (stage.webkitRequestFullscreen) stage.webkitRequestFullscreen();
@@ -326,7 +332,7 @@ let last = null;
 const fmt = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
 async function stats() {
   const el = vid(); if (!el) return;
-  el.controls = false;
+  el.controls = !!el.webkitDisplayingFullscreen || document.documentElement.classList.contains('bare');   // ?bare: browser's own controls
   const live = !el.paused && el.readyState >= 2;
   $('live').textContent = rec.on ? (rec.paused ? 'PAUSED' : live ? 'PLAYBACK' : 'Loading') : livePaused ? 'PAUSED' : live ? 'LIVE' : 'Connecting';
   $('live').classList.toggle('live', live && !rec.on); $('live').classList.toggle('pb', rec.on);
