@@ -1,0 +1,41 @@
+# go2rtc for one MIPC/Vimtag camera. Run go2rtc as the same user as `mipc-cam serve` (it reads the password file
+# and the playback slot files). Everything listens on localhost except WebRTC media; nginx fronts the rest.
+api:
+  listen: "127.0.0.1:1984"
+  base_path: "/cam"            # the viewer expects go2rtc under /cam/ on its own origin
+rtsp:
+  listen: "127.0.0.1:8554"     # exec sources push here; also handy for VLC/Home Assistant on this machine
+rtmp:
+  listen: ""
+webrtc:
+  # Media goes straight to this machine's LAN address on 8555 (UDP, TCP fallback). Signaling rides the HTTPS
+  # websocket. Keep 8555 off your router's port forwards: this is meant for your LAN (and VPN).
+  listen: ":8555"
+  candidates:
+    - 192.168.1.10:8555         # <- this machine's LAN address
+  ice_servers: []
+log:
+  level: info
+streams:
+  # Block lists, not [inline, lists]: a `{output}` inside [ ] breaks go2rtc's YAML parsing (and every stream with it).
+  # Second source of each = Opus audio for WebRTC (browsers' WebRTC can't play the camera's AAC); only runs on demand.
+  camera:
+    - exec:/usr/local/bin/mipc-cam relay p0 {output}       # main stream (1920x1080 on an F130)
+    - ffmpeg:camera#audio=opus
+  camera_sub:
+    - exec:/usr/local/bin/mipc-cam relay p1 {output}       # sub stream (640x360)
+    - ffmpeg:camera_sub#audio=opus
+  # SD-card playback slots. go2rtc won't create exec sources through its API, so they're declared here and
+  # `mipc-cam serve` points a free one at the requested recording before the viewer connects.
+  camera_rec1:
+    - exec:/usr/local/bin/mipc-cam replay 1 {output}
+    - ffmpeg:camera_rec1#audio=opus
+  camera_rec2:
+    - exec:/usr/local/bin/mipc-cam replay 2 {output}
+    - ffmpeg:camera_rec2#audio=opus
+  camera_rec3:
+    - exec:/usr/local/bin/mipc-cam replay 3 {output}
+    - ffmpeg:camera_rec3#audio=opus
+  camera_rec4:
+    - exec:/usr/local/bin/mipc-cam replay 4 {output}
+    - ffmpeg:camera_rec4#audio=opus

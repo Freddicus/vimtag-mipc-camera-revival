@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>Camera</title>
+<!-- mipc-cam viewer: a modern replacement for the web page built into old MIPC-platform cameras (Vimtag and
+     others), whose live view needed a dead NPAPI/Flash plugin. https://github.com/Freddicus/vimtag-mipc-camera-revival
+     Expects, on the same origin (see config/nginx): /cam/ = go2rtc (base_path /cam), /api/ = `mipc-cam serve`.
+     Video: go2rtc's player, WebRTC with MSE as automatic fallback. Streams: camera (main), camera_sub, and
+     camera_rec1-4 (SD-card playback slots). #recordings opens straight into the recordings. -->
+<style>
+  :root { --bg:#111827; --card:#1f2937; --line:#374151; --ink:#eef2f7; --muted:#9aa6b8; --accent:#338ced; --bad:#f87171; }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.35 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { min-height: 100vh; padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+  .app { display: grid; gap: 14px; max-width: 1600px; margin: 0 auto; }
+  @media (min-width: 960px) { .app { grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
+    .side { max-height: calc(100vh - 24px); overflow-y: auto; position: sticky; top: 12px;
+      scrollbar-width: thin; scrollbar-color: #4b5563 transparent; } }
+  header { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .chip { font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 999px; background: var(--card);
+    border: 1px solid var(--line); color: var(--muted); }
+  .chip.live { color: #fff; background: #b91c1c; border-color: #b91c1c; }
+  .chip.rtc { color: #fff; background: #1d4ed8; border-color: #1d4ed8; }
+  .stage { position: relative; background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; }
+  .stage:fullscreen { border-radius: 0; aspect-ratio: auto; }
+  video-stream, video-stream video { display: block; width: 100%; height: 100%; }
+  video-stream video { object-fit: contain; background: #000; }
+  video-stream .info, video-stream .mode, video-stream .status { display: none; }   /* player's own RTC/MSE label: the chip shows it */
+  .vwrap { position: relative; }
+  .fsbtn { position: absolute; top: 10px; right: 10px; width: 42px; height: 42px; min-height: 0; padding: 0;
+    display: grid; place-items: center; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3); color: #fff; }
+  .fsbtn:hover { background: rgba(0,0,0,.75); }
+  .stats { position: absolute; left: 10px; bottom: 10px; padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,.6);
+    color: #cbd5e1; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
+  .pad { position: absolute; right: 12px; bottom: 12px; display: grid; gap: 5px;
+    grid-template-columns: repeat(3, 48px); grid-template-rows: repeat(3, 48px); }
+  .pad button { padding: 0; min-height: 0; font-size: 19px; touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3); }
+  .pad button:active, .pad button.on { background: rgba(51,140,237,.8); }
+  .pad .up { grid-area: 1 / 2; } .pad .left { grid-area: 2 / 1; } .pad .right { grid-area: 2 / 3; } .pad .down { grid-area: 3 / 2; }
+  @media (max-width: 520px) { .pad { grid-template-columns: repeat(3, 40px); grid-template-rows: repeat(3, 40px); right: 8px; bottom: 8px; }
+    .stats { position: static; background: none; padding: 6px 2px 0; color: var(--muted); } }
+  .stats:empty { display: none; }
+  .tools { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  button, .seg label { font: inherit; font-weight: 600; color: var(--ink); background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 14px; min-height: 42px; cursor: pointer; }
+  button:hover { border-color: #4b5563; } button:disabled { opacity: .5; cursor: default; }
+  button.danger { color: var(--bad); } button.danger.armed { color: #fff; background: #b91c1c; border-color: #b91c1c; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .seg label { border: 0; border-radius: 0; min-height: 40px; padding: 9px 13px; display: inline-flex; align-items: center; }
+  .seg label + input + label, .seg input + label ~ label { border-left: 1px solid var(--line); }
+  .seg input:checked + label { background: var(--accent); color: #fff; }
+  .seg input:focus-visible + label { outline: 2px solid #93c5fd; outline-offset: -2px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .side { display: grid; gap: 12px; align-content: start; }
+  .card h2 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px 12px; margin: 10px 0; }
+  .row > span { color: var(--ink); }
+  .slider { display: grid; grid-template-columns: 96px 1fr 34px; align-items: center; gap: 10px; margin: 12px 0; }
+  .slider output { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); min-height: 28px; }
+  .switch { position: relative; width: 46px; height: 28px; flex: none; }
+  .switch input { opacity: 0; width: 100%; height: 100%; margin: 0; position: absolute; cursor: pointer; z-index: 1; }
+  .switch i { position: absolute; inset: 0; border-radius: 999px; background: #4b5563; }
+  .ready .switch i { transition: background .15s; } .ready .switch i::after { transition: transform .15s; }
+  .switch i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+    background: #fff; }
+  .switch input:checked + i { background: var(--accent); } .switch input:checked + i::after { transform: translateX(18px); }
+  .switch input:focus-visible + i { outline: 2px solid #93c5fd; outline-offset: 2px; }
+  .text { display: flex; gap: 8px; } .text input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0 0 12px; font-size: 14px; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .toast { position: fixed; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    background: #0b1220; border: 1px solid var(--line); padding: 9px 14px; border-radius: 10px; font-size: 14px;
+    opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .toast.show { opacity: 1; } .toast.err { border-color: var(--bad); color: #fecaca; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+  /* ---------- recordings ---------- */
+  .chip.pb { color: #111827; background: #fbbf24; border-color: #fbbf24; }
+  body.rec-mode .pad, body.rec-mode .live-only { display: none; }
+  body:not(.rec-mode) .rec-only { display: none; }
+  .rec { margin-top: 12px; display: grid; gap: 12px; }
+  .days { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+  .days::-webkit-scrollbar { display: none; }
+  .days button { min-height: 36px; padding: 6px 12px; border-radius: 999px; white-space: nowrap; font-size: 14px; }
+  .days button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .rec-ctl { display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; }
+  .clock { display: grid; line-height: 1.15; margin-right: auto; min-width: 150px; }
+  .clock b { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .clock span { color: var(--muted); font-size: 13px; }
+  .btns { display: flex; gap: 8px; align-items: center; }
+  .pbar { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; }
+  .pbar button { min-height: 44px; min-width: 58px; padding: 0 12px; background: rgba(0,0,0,.55); border-color: rgba(255,255,255,.3);
+    color: #fff; display: grid; place-items: center; }
+  .pbar button:hover { background: rgba(0,0,0,.75); }
+  @media (max-width: 520px) { .pbar { right: 8px; bottom: 8px; } .pbar button { min-height: 38px; min-width: 48px; padding: 0 8px; } }
+  details.dl { position: relative; }
+  details.dl summary { list-style: none; font-weight: 600; background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 14px; min-height: 42px; cursor: pointer; display: flex; align-items: center; }
+  details.dl summary::-webkit-details-marker { display: none; }
+  details.dl[open] summary { border-color: var(--accent); }
+  .menu { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 5; min-width: 190px; padding: 6px;
+    background: #0b1220; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.45); }
+  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; min-height: 38px; padding: 8px 10px; }
+  .menu button:hover { background: var(--card); }
+  .tl-wrap { display: grid; gap: 4px; }
+  .tl-cap { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .tl { position: relative; height: 40px; border-radius: 8px; background: #0b1220; border: 1px solid var(--line);
+    cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; overflow: hidden; }
+  .tl .span { position: absolute; top: 0; bottom: 0; background: rgba(51,140,237,.45); border-left: 1px solid rgba(51,140,237,.9);
+    border-right: 1px solid rgba(51,140,237,.9); min-width: 2px; }
+  .tl .tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid rgba(255,255,255,.09); }
+  .tl .zoom { position: absolute; top: 0; bottom: 0; background: rgba(255,255,255,.08); outline: 1px solid rgba(255,255,255,.35);
+    outline-offset: -1px; pointer-events: none; }
+  .tl .head { position: absolute; top: -1px; bottom: -1px; width: 2px; margin-left: -1px; background: #fbbf24; pointer-events: none; }
+  .tl .now { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, transparent 0 5px,
+    rgba(255,255,255,.04) 5px 10px); pointer-events: none; }
+  .tl .hover, .tl .tip { display: none; }
+  .tl .hover { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,.7); pointer-events: none; }
+  .tl .tip { position: absolute; top: 50%; transform: translate(-50%, -50%); padding: 2px 6px; border-radius: 5px;
+    background: rgba(0,0,0,.8); color: #fff; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
+  .tl-axis { position: relative; height: 15px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .tl-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  .tl-axis span:first-child { transform: none; }
+  .rec-note { color: var(--muted); font-size: 13px; margin: 0; }
+</style>
+</head>
+<body>
+<div class="app">
+  <main>
+    <header>
+      <h1>Camera</h1>
+      <span class="chip" id="live">Connecting</span>
+      <span class="chip" id="via" title="How the video reaches this browser">…</span>
+      <div class="seg" role="radiogroup" aria-label="Live or recordings">
+        <input type="radio" name="view" id="view-live" value="live" checked><label for="view-live">Live</label>
+        <input type="radio" name="view" id="view-rec" value="rec"><label for="view-rec">Recordings</label>
+      </div>
+    </header>
+    <div class="vwrap">
+    <div class="stage" id="stage">
+      <video-stream id="v"></video-stream>
+      <button class="fsbtn" id="fs" aria-label="Full screen" title="Full screen (F or double-click)">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2"
+          stroke-linecap="round" stroke-linejoin="round"><path id="fs-ico" d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+      </button>
+      <div class="pad" aria-label="Pan and tilt (arrow keys work too)">
+        <button class="up" data-d="up" aria-label="Tilt up">▲</button>
+        <button class="left" data-d="left" aria-label="Pan left">◀</button>
+        <button class="right" data-d="right" aria-label="Pan right">▶</button>
+        <button class="down" data-d="down" aria-label="Tilt down">▼</button>
+      </div>
+      <div class="pbar rec-only" aria-label="Playback">
+        <button id="rec-back" aria-label="Back 30 seconds">−30s</button>
+        <button id="rec-pp" aria-label="Pause"></button>
+        <button id="rec-fwd" aria-label="Forward 30 seconds">+30s</button>
+      </div>
+    </div>
+    <div class="stats" id="stats" aria-live="off"></div>
+    </div>
+    <section class="rec rec-only" id="rec" aria-label="Recordings on the camera's SD card">
+      <div class="days" id="days" aria-label="Day"></div>
+      <div class="rec-ctl">
+        <div class="clock" aria-live="off"><b id="rec-time">--:--:--</b><span id="rec-date">Loading recordings…</span></div>
+        <div class="btns">
+          <details class="dl" id="dl"><summary>⬇ Save</summary>
+            <div class="menu" role="menu" aria-label="Save a clip starting here">
+              <button data-min="1" role="menuitem">1 minute from here</button>
+              <button data-min="5" role="menuitem">5 minutes from here</button>
+              <button data-min="15" role="menuitem">15 minutes from here</button>
+              <button data-min="30" role="menuitem">30 minutes from here</button>
+            </div></details>
+        </div>
+      </div>
+      <div class="tl-wrap">
+        <div class="tl-cap"><span>Whole day</span><span>tap to jump</span></div>
+        <div class="tl" id="tl-day" role="slider" aria-label="Day timeline" tabindex="0"></div>
+        <div class="tl-axis" id="ax-day"></div>
+      </div>
+      <div class="tl-wrap">
+        <div class="tl-cap"><span id="hour-cap">Hour</span><span>tap to jump</span></div>
+        <div class="tl" id="tl-hour" role="slider" aria-label="Hour timeline" tabindex="0"></div>
+        <div class="tl-axis" id="ax-hour"></div>
+      </div>
+      <p class="rec-note" id="rec-note">Recordings come straight off the camera's own SD card (set it to record continuously).</p>
+    </section>
+    <div class="tools">
+      <div class="seg live-only" role="radiogroup" aria-label="Stream quality">
+        <input type="radio" name="q" id="q-hd" value="camera"><label for="q-hd">HD · 15 fps</label>
+        <input type="radio" name="q" id="q-sd" value="camera_sub"><label for="q-sd">SD · 5 fps</label>
+      </div>
+      <button id="snd">🔇 Sound off</button>
+      <button id="snap">📷 Snapshot</button>
+      <button id="pip" hidden>⧉ Picture in picture</button>
+    </div>
+  </main>
+
+  <aside class="side">
+    <section class="card" aria-labelledby="h-pic">
+      <h2 id="h-pic">Picture</h2>
+      <div class="row"><span>Day / night</span>
+        <div class="seg" role="radiogroup" aria-label="Day or night mode">
+          <input type="radio" name="mode" id="m-auto" value="auto"><label for="m-auto">Auto</label>
+          <input type="radio" name="mode" id="m-day" value="day"><label for="m-day">Day</label>
+          <input type="radio" name="mode" id="m-night" value="night"><label for="m-night">Night</label>
+        </div></div>
+      <div class="slider"><label for="brightness">Brightness</label><input type="range" id="brightness" min="0" max="100"><output for="brightness"></output></div>
+      <div class="slider"><label for="contrast">Contrast</label><input type="range" id="contrast" min="0" max="100"><output for="contrast"></output></div>
+      <div class="slider"><label for="color_saturation">Saturation</label><input type="range" id="color_saturation" min="0" max="100"><output for="color_saturation"></output></div>
+      <div class="slider"><label for="sharpness">Sharpness</label><input type="range" id="sharpness" min="0" max="100"><output for="sharpness"></output></div>
+      <div class="row"><label for="flip">Flip 180° (mounted upside down)</label><span class="switch"><input type="checkbox" id="flip" role="switch"><i></i></span></div>
+      <div class="row"><span>Light frequency</span>
+        <div class="seg" role="radiogroup" aria-label="Light frequency">
+          <input type="radio" name="pf" id="pf-60" value="0"><label for="pf-60">60 Hz</label>
+          <input type="radio" name="pf" id="pf-50" value="1"><label for="pf-50">50 Hz</label>
+        </div></div>
+      <p class="hint">US power is 60 Hz. If you see rolling bands under indoor lights, try the other setting: this camera's labels for it are ambiguous.</p>
+    </section>
+
+    <section class="card" aria-labelledby="h-osd">
+      <h2 id="h-osd">On-screen text</h2>
+      <div class="row"><label for="osd_clock">Date and time</label><span class="switch"><input type="checkbox" id="osd_clock" role="switch"><i></i></span></div>
+      <div class="row"><label for="osd_12h">12-hour clock</label><span class="switch"><input type="checkbox" id="osd_12h" role="switch"><i></i></span></div>
+      <div class="row"><label for="osd_week">Day of week</label><span class="switch"><input type="checkbox" id="osd_week" role="switch"><i></i></span></div>
+      <label for="osd_text" class="sr">Caption</label>
+      <div class="text"><input id="osd_text" maxlength="24" placeholder="Caption (empty = none)" autocomplete="off"><button id="osd_save">Save</button></div>
+    </section>
+
+    <section class="card" aria-labelledby="h-aud">
+      <h2 id="h-aud">Audio</h2>
+      <div class="slider"><label for="mic">Microphone</label><input type="range" id="mic" min="0" max="100"><output for="mic"></output></div>
+    </section>
+
+    <section class="card" aria-labelledby="h-cam">
+      <h2 id="h-cam">Camera</h2>
+      <dl id="status"></dl>
+      <div class="row"><label for="recording">Record to SD card (continuous)</label><span class="switch"><input type="checkbox" id="recording" role="switch"><i></i></span></div>
+      <p class="hint" id="rec-hint" hidden>A weekly schedule is set in the vendor app; switching here replaces it with continuous.</p>
+      <button class="danger" id="reboot">Reboot camera</button>
+      <p class="hint">Takes about a minute; the picture comes back by itself.</p>
+    </section>
+  </aside>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
+<script type="module">
+import '/cam/video-stream.js';
+const $ = id => document.getElementById(id);
+if (new URLSearchParams(location.search).has('debug')) {   // ?debug: show script errors on the page
+  const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
+  addEventListener('error', e => show('error: ' + e.message + ' @' + e.lineno));
+  addEventListener('unhandledrejection', e => show('rejection: ' + (e.reason?.stack || e.reason)));
+}
+
+const v = $('v');
+const vid = () => v.querySelector('video');
+
+// ---------- video: WebRTC first, MSE in parallel as the fallback (go2rtc's player keeps whichever wins) ----------
+let src = localStorage.getItem('camSrc') || 'camera';
+let cur = src;                                         // stream actually shown (live, or a playback slot)
+v.mode = 'webrtc,mse';
+v.background = false;
+// go2rtc's player ignores a new src while connected: drop the old connection first
+let lastSwitch = 0, livePaused = false;
+function setStream(name) {
+  cur = name; lastSwitch = Date.now();
+  clearTimeout(v.reconnectTID); v.reconnectTID = 0;
+  v.ondisconnect();
+  if (name) v.src = new URL('/cam/api/ws?src=' + name, location.href);
+  else v.wsURL = '';
+}
+const play = () => setStream(src);
+document.querySelectorAll('input[name=q]').forEach(r => {
+  r.checked = r.value === src;
+  r.addEventListener('change', () => { src = r.value; localStorage.setItem('camSrc', src); play(); });
+});
+play();
+
+$('snd').addEventListener('click', () => {
+  const el = vid(); if (!el) return;
+  el.muted = !el.muted; if (!el.muted) el.play().catch(() => {});
+  $('snd').textContent = el.muted ? '🔇 Sound off' : '🔊 Sound on';
+});
+$('snap').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/cam/api/frame.jpeg?src=' + (rec.on && cur ? cur : 'camera'), { cache: 'no-store' }); if (!r.ok) throw 0;
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(await r.blob()),
+      download: 'camera-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.jpg' });
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); toast('Snapshot saved');
+  } catch (e) { toast('Snapshot failed', true); }
+});
+// Full screen: the OS's own full screen for the whole feed (keeps the pan/tilt pad). iPad Safari needs the webkit
+// prefix; iPhone Safari only allows its native video player (no pad there).
+const stage = $('stage');
+const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
+function toggleFs() {
+  if (fsEl()) return (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  if (stage.requestFullscreen) stage.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+  else if (stage.webkitRequestFullscreen) stage.webkitRequestFullscreen();
+  else if (vid()?.webkitEnterFullscreen) vid().webkitEnterFullscreen();
+}
+function showFs() {
+  const on = !!fsEl();
+  $('fs-ico').setAttribute('d', on ? 'M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5' : 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5');
+  $('fs').setAttribute('aria-label', on ? 'Exit full screen' : 'Full screen');
+}
+$('fs').addEventListener('click', toggleFs);
+stage.addEventListener('dblclick', e => { if (!e.target.closest('.pad, .fsbtn')) toggleFs(); });
+addEventListener('keydown', e => { if ((e.key === 'f' || e.key === 'F') && !e.target.matches('input, textarea')) toggleFs(); });
+document.addEventListener('fullscreenchange', showFs);
+document.addEventListener('webkitfullscreenchange', showFs);
+
+// live badge + transport + stats (the "technical goodies")
+let last = null;
+const fmt = n => n.toLocaleString(undefined, { maximumFractionDigits: 1 });
+async function stats() {
+  const el = vid(); if (!el) return;
+  el.controls = false;
+  const live = !el.paused && el.readyState >= 2;
+  $('live').textContent = rec.on ? (rec.paused ? 'PAUSED' : live ? 'PLAYBACK' : 'Loading') : livePaused ? 'PAUSED' : live ? 'LIVE' : 'Connecting';
+  $('live').classList.toggle('live', live && !rec.on); $('live').classList.toggle('pb', rec.on);
+  const rtc = !!el.srcObject;                         // WebRTC hands the element a MediaStream; MSE uses a blob URL
+  $('via').textContent = rtc ? 'WebRTC' : v.mseCodecs ? 'MSE' : '…';
+  $('via').classList.toggle('rtc', rtc);
+  const parts = [];
+  if (el.videoWidth) parts.push(el.videoWidth + '×' + el.videoHeight);
+  if (rtc && v.pc) {
+    let inb, pair;
+    (await v.pc.getStats()).forEach(s => {
+      if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
+      if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s;
+    });
+    if (inb) {
+      if (inb.framesPerSecond) parts.push(Math.round(inb.framesPerSecond) + ' fps');
+      if (inb.jitterBufferEmittedCount) parts.push('buffer ' + Math.round(1000 * inb.jitterBufferDelay / inb.jitterBufferEmittedCount) + ' ms');
+      if (last && inb.timestamp > last.t) parts.push(fmt((inb.bytesReceived - last.b) * 8 / (inb.timestamp - last.t) / 1000) + ' Mbps');
+      last = { t: inb.timestamp, b: inb.bytesReceived };
+    }
+    if (pair?.currentRoundTripTime != null && pair.currentRoundTripTime < 2) parts.push('RTT ' + Math.round(pair.currentRoundTripTime * 1000) + ' ms');
+  } else if (el.buffered.length) {
+    parts.push('buffer ' + Math.max(0, Math.round(1000 * (el.buffered.end(el.buffered.length - 1) - el.currentTime))) + ' ms');
+    last = null;
+  }
+  $('stats').textContent = parts.join(' · ');
+}
+setInterval(stats, 1000);
+
+// ---------- pan/tilt: tap = one step, hold = a step every 400 ms (same as the camera's own UI) ----------
+const api = (path, body) => fetch(path, { method: body === undefined ? 'GET' : 'POST',
+  headers: { 'X-Cam': '1', 'Content-Type': 'application/json' }, cache: 'no-store',
+  body: body === undefined ? undefined : JSON.stringify(body) }).then(async r => {
+    const j = await r.json().catch(() => ({})); if (!r.ok || !j.ok) throw new Error(j.err || r.status); return j; });
+let busy = false, timer = null;
+const step = async d => { if (busy) return; busy = true; try { await api('/api/ptz?d=' + d, {}); } catch (e) {} busy = false; };
+const stop = () => { clearInterval(timer); timer = null; document.querySelectorAll('.pad .on').forEach(b => b.classList.remove('on')); };
+document.querySelectorAll('.pad button').forEach(b => {
+  b.addEventListener('pointerdown', e => { e.preventDefault(); stop(); b.classList.add('on'); step(b.dataset.d);
+    timer = setInterval(() => step(b.dataset.d), 400); try { b.setPointerCapture(e.pointerId); } catch (_) {} });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => b.addEventListener(t, stop));
+  b.addEventListener('contextmenu', e => e.preventDefault());
+});
+const keys = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
+addEventListener('keydown', e => {
+  if (e.target.matches('input, textarea, summary, .menu button')) return;
+  if (rec.on) {                                  // recordings: ←/→ = 30 s, space = pause/play
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); skip(e.key === 'ArrowLeft' ? -30 : 30); }
+    else if (e.key === ' ' && !e.target.matches('button')) { e.preventDefault(); togglePause(); }
+    return;
+  }
+  if (!keys[e.key]) return;
+  e.preventDefault(); step(keys[e.key]);
+});
+
+// ---------- recordings (the camera's own SD card; see `mipc-cam replay`) ----------
+// Times are the camera's labels: local wall-clock time written as if it were UTC, so format them in UTC.
+const rec = { on: false, paused: false, days: [], day: null, spans: [], nowMs: 0, hour: null,
+              start: null, t0: null, pos: null, busy: false, hiddenAt: 0 };
+const fmtT = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const fmtHM = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' });
+const fmtH = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric' });
+const fmtD = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' });
+const H = 3600e3, DAY = 24 * H;
+const dayLabel = d => { const n = Math.floor(rec.nowMs / DAY) * DAY - d * 1000;
+  return n === 0 ? 'Today' : n === DAY ? 'Yesterday' : fmtD.format(d * 1000); };
+
+function curPos() {
+  if (rec.paused || rec.start == null) return rec.pos;
+  const el = vid();
+  if (!el || el.readyState < 2 || el.paused) return rec.pos ?? rec.start;
+  if (rec.t0 == null) rec.t0 = el.currentTime;        // first frame of this stream = segment start
+  return rec.start + Math.max(0, el.currentTime - rec.t0) * 1000;
+}
+
+async function recPlay(t) {
+  if (rec.busy) return; rec.busy = true;
+  t = Math.round(t);
+  rec.paused = false; rec.pos = t; rec.start = null; rec.t0 = null;
+  ppIcon(false);
+  try {
+    const r = await api('/api/rec/play', { t });
+    rec.start = r.start_ms; rec.pos = r.start_ms;
+    const d = Math.floor(r.start_ms / DAY) * 86400;
+    if (d !== rec.day) await loadDay(d);
+    setHour(Math.floor(r.start_ms / H) * H);
+    setStream(r.src);
+  } catch (e) { toast(e.message === '404' || /no recording/.test(e.message) ? 'Nothing recorded after that time' : 'Playback failed', true); }
+  rec.busy = false; drawHeads();
+}
+function togglePause() {
+  if (!rec.on) return;
+  if (rec.paused) return recPlay(rec.pos);
+  rec.pos = curPos(); rec.paused = true; setStream('');
+  ppIcon(true);
+}
+function ppIcon(paused) {
+  $('rec-pp').innerHTML = paused ? '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 4.5v15l12.5-7.5z" fill="currentColor"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M7 4.5h3.5v15H7zM13.5 4.5H17v15h-3.5z" fill="currentColor"/></svg>';
+  $('rec-pp').setAttribute('aria-label', paused ? 'Play' : 'Pause');
+}
+ppIcon(false);
+const skip = s => { const p = curPos(); if (p != null) recPlay(p + s * 1000); };
+$('rec-pp').addEventListener('click', togglePause);
+$('rec-back').addEventListener('click', () => skip(-30));
+$('rec-fwd').addEventListener('click', () => skip(30));
+document.querySelectorAll('.menu button').forEach(b => b.addEventListener('click', () => {
+  $('dl').open = false;
+  const p = curPos(); if (p == null) return;
+  // a plain link so the browser streams the file to disk; the Pi pulls it off the camera ~4x faster than real time
+  const a = Object.assign(document.createElement('a'), { href: `/api/rec/download?t=${Math.round(p)}&dur=${b.dataset.min * 60}`, download: '' });
+  document.body.append(a); a.click(); a.remove();
+  toast(`Saving ${b.dataset.min} min from ${fmtHM.format(p)}…`);
+}));
+document.addEventListener('click', e => { if (!e.target.closest('#dl')) $('dl').open = false; });
+
+async function loadDays() {
+  const r = await api('/api/rec/days');
+  rec.days = r.days; rec.nowMs = r.now_ms;
+  $('days').replaceChildren(...rec.days.map(d => Object.assign(document.createElement('button'), {
+    textContent: dayLabel(d), onclick: () => loadDay(d, true) })));
+  $('days').querySelectorAll('button').forEach((b, i) => b.dataset.day = rec.days[i]);
+}
+async function loadDay(d, pickHour) {
+  const r = await api('/api/rec/day?d=' + d);
+  rec.day = d; rec.spans = r.spans; rec.nowMs = r.now_ms;
+  $('days').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.day === d)));
+  if (pickHour || rec.hour == null || Math.floor(rec.hour / DAY) * 86400 !== d) {
+    const last = rec.spans.at(-1);
+    setHour(Math.floor((last ? last[1] - 1 : d * 1000) / H) * H);
+  }
+  drawDay();
+  if (!rec.spans.length) $('rec-date').textContent = 'No recordings that day';
+}
+function setHour(h) { rec.hour = h; $('hour-cap').textContent = fmtD.format(h) + ' · ' + fmtH.format(h) + '–' + fmtH.format(h + H); drawHour(); drawDay(); }
+
+const el$ = (cls, css) => Object.assign(document.createElement('div'), { className: cls, style: css || '' });
+function paint(bar, from, len, ticks) {
+  const pct = t => ((t - from) / len * 100).toFixed(3) + '%';
+  const kids = [];
+  for (const t of ticks) kids.push(el$('tick', `left:${pct(t)}`));
+  for (const [s, e] of rec.spans) if (e > from && s < from + len)
+    kids.push(el$('span', `left:${pct(Math.max(s, from))};width:calc(${pct(Math.min(e, from + len))} - ${pct(Math.max(s, from))})`));
+  if (rec.nowMs < from + len) kids.push(el$('now', `left:${pct(Math.max(rec.nowMs, from))}`));
+  return kids;
+}
+function axis(box, from, len, marks, fmt) {
+  box.replaceChildren(...marks.map(t => Object.assign(document.createElement('span'),
+    { textContent: fmt(t), style: `left:${((t - from) / len * 100).toFixed(3)}%` })));
+}
+function drawDay() {
+  if (rec.day == null) return;
+  const from = rec.day * 1000, ticks = [...Array(8)].map((_, i) => from + i * 3 * H);
+  const kids = paint($('tl-day'), from, DAY, ticks.slice(1));
+  if (rec.hour != null) kids.push(el$('zoom', `left:${((rec.hour - from) / DAY * 100).toFixed(3)}%;width:${(100 / 24).toFixed(3)}%`));
+  kids.push(el$('head'), el$('hover'), el$('tip'));
+  $('tl-day').replaceChildren(...kids);
+  const every = $('tl-day').clientWidth < 520 ? 2 : 1;           // phones: label every 6 h
+  axis($('ax-day'), from, DAY, ticks.filter((_, i) => i % every === 0), t => fmtH.format(t).replace(/\s/g, '').toLowerCase());
+  drawHeads();
+}
+function drawHour() {
+  if (rec.hour == null) return;
+  const from = rec.hour, ticks = [...Array(6)].map((_, i) => from + i * 10 * 60e3);
+  $('tl-hour').replaceChildren(...paint($('tl-hour'), from, H, ticks.slice(1)), el$('head'), el$('hover'), el$('tip'));
+  axis($('ax-hour'), from, H, ticks, t => fmtHM.format(t).replace(/\s?[AP]M$/i, '').replace(/^\d+:/, ':'));
+  $('ax-hour').firstChild.textContent = fmtH.format(from);
+  drawHeads();
+}
+function drawHeads() {
+  const p = curPos();
+  for (const [id, from, len] of [['tl-day', (rec.day ?? 0) * 1000, DAY], ['tl-hour', rec.hour ?? 0, H]]) {
+    const h = $(id).querySelector('.head'); if (!h) continue;
+    const x = p == null ? -1 : (p - from) / len;
+    h.style.display = x >= 0 && x <= 1 ? '' : 'none'; h.style.left = (x * 100).toFixed(3) + '%';
+    $(id).setAttribute('aria-valuetext', p == null ? 'nothing playing' : fmtT.format(p));
+  }
+  if (p != null) { $('rec-time').textContent = fmtT.format(p); $('rec-date').textContent = fmtD.format(p); }
+}
+// Timelines: hover shows the time; press-drag-release jumps there. Day bar also moves the hour zoom.
+for (const [id, isDay] of [['tl-day', true], ['tl-hour', false]]) {
+  const bar = $(id);
+  const at = e => { const r = bar.getBoundingClientRect(); const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    return { x, t: (isDay ? (rec.day ?? 0) * 1000 : rec.hour ?? 0) + x * (isDay ? DAY : H) }; };
+  const show = e => { const { x, t } = at(e), hv = bar.querySelector('.hover'), tip = bar.querySelector('.tip'); if (!hv) return;
+    hv.style.display = tip.style.display = 'block'; hv.style.left = tip.style.left = (x * 100) + '%';
+    tip.style.left = `clamp(34px, ${x * 100}%, calc(100% - 34px))`; tip.textContent = (isDay ? fmtHM : fmtT).format(t); };
+  const hide = () => bar.querySelectorAll('.hover, .tip').forEach(n => n.style.display = 'none');
+  let down = false;
+  bar.addEventListener('pointerdown', e => { if (rec.day == null) return; down = true; bar.setPointerCapture(e.pointerId); show(e); });
+  bar.addEventListener('pointermove', e => { if (down || e.pointerType === 'mouse') show(e); });
+  bar.addEventListener('pointerleave', () => { if (!down) hide(); });
+  bar.addEventListener('pointerup', e => { if (!down) return; down = false; hide();
+    const { t } = at(e); if (isDay) setHour(Math.floor(t / H) * H); recPlay(t); });
+  bar.addEventListener('pointercancel', () => { down = false; hide(); });
+  bar.addEventListener('keydown', e => {
+    const step = isDay ? 15 * 60 : 30;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); skip(e.key === 'ArrowLeft' ? -step : step); }
+  });
+  hide();
+}
+
+async function setView(view) {
+  const on = view === 'rec';
+  if (on === rec.on) return;
+  rec.on = on; document.body.classList.toggle('rec-mode', on); livePaused = false;
+  v.background = on || inPip();                                        // never let the player auto-restart a recording on its own
+  if (!on) { rec.pos = curPos(); setStream(src); return; }
+  setStream('');
+  try {
+    await loadDays();
+    if (!rec.days.length) { $('rec-date').textContent = 'No recordings on the card'; return; }
+    await loadDay(rec.days[0], true);
+    const last = rec.spans.at(-1);
+    recPlay(rec.pos ?? (last ? Math.max(last[0], last[1] - 60e3) : rec.days[0] * 1000));   // default: the last minute
+  } catch (e) { toast('Camera not answering', true); }
+}
+document.querySelectorAll('input[name=view]').forEach(r => r.addEventListener('change', () => setView(r.value)));
+
+setInterval(() => {
+  if (!rec.on) return;
+  drawHeads();
+  // the player reconnects to the same slot by itself when a stream ends or drops; a recording would restart from
+  // its first segment, so take over: carry on from where it was, or go live once playback has caught up with now
+  if (v.reconnectTID && !rec.busy && !rec.paused) {
+    clearTimeout(v.reconnectTID); v.reconnectTID = 0;
+    const p = curPos();
+    if (p != null && p > rec.nowMs - 20e3) { toast('Caught up: showing live'); $('view-live').click(); }
+    else if (p != null) recPlay(p);
+  }
+}, 250);
+setInterval(async () => {                                   // today's timeline grows while you watch
+  if (!rec.on || rec.day == null) return;
+  try { const r = await api('/api/rec/days'); rec.nowMs = r.now_ms;
+    if (rec.day === r.days[0]) { await loadDay(rec.day); drawHour(); } } catch (e) {}
+}, 30000);
+document.addEventListener('visibilitychange', () => {       // hidden tab: stop pulling from the card, resume on return
+  if (!rec.on || rec.paused || inPip()) return;
+  if (document.hidden) { rec.pos = curPos(); rec.hiddenAt = Date.now(); setStream(''); }
+  else if (rec.hiddenAt) { rec.hiddenAt = 0; recPlay(rec.pos); }
+});
+
+// ---------- OS media controls ----------
+// Media Session = what the OS shows as "Now Playing": iOS/iPadOS lock screen + Control Center, macOS Control
+// Center + media keys, AirPods, Chrome/Edge's media hub, and the skip buttons in Safari's picture-in-picture
+// window. The OS only shows it while video with sound is playing (so: Sound on). Live: play/pause.
+// Recordings: play/pause, ±skip, and a scrubber across the day (position = time of day).
+const ms = 'mediaSession' in navigator ? navigator.mediaSession : null;
+function userPause() {
+  if (rec.on) { if (!rec.paused) togglePause(); }
+  else if (!livePaused) { livePaused = true; setStream(''); }
+  syncMedia();
+}
+function userPlay() {
+  if (rec.on) { if (rec.paused) togglePause(); }
+  else if (livePaused) { livePaused = false; play(); }
+  syncMedia();
+}
+const act = (name, fn) => { try { ms.setActionHandler(name, fn); } catch (e) {} };   // unsupported actions throw
+let mediaKey = '', lastPos = 0;
+function syncMedia() {
+  if (!ms) return;
+  const paused = rec.on ? rec.paused : livePaused;
+  ms.playbackState = paused ? 'paused' : 'playing';
+  const key = rec.on + '|' + (rec.on ? Math.floor((curPos() ?? 0) / 60e3) : '') + '|' + cur;
+  if (key !== mediaKey) {                     // metadata: only when mode / minute / stream changes
+    mediaKey = key;
+    const p = curPos();
+    ms.metadata = new MediaMetadata({
+      title: rec.on ? 'Recording · ' + (p != null ? fmtHM.format(p) : '') : 'Live',
+      artist: 'Camera', album: rec.on && p != null ? fmtD.format(p) : location.hostname,
+      artwork: cur ? [{ src: '/cam/api/frame.jpeg?src=' + cur, sizes: '1920x1080', type: 'image/jpeg' }] : [] });
+    act('play', userPlay); act('pause', userPause);
+    act('seekbackward', rec.on ? d => skip(-(d.seekOffset || 30)) : null);
+    act('seekforward', rec.on ? d => skip(d.seekOffset || 30) : null);
+    act('seekto', rec.on ? d => { if (rec.day != null) recPlay(rec.day * 1000 + d.seekTime * 1000); } : null);
+  }
+  try {
+    if (!rec.on) ms.setPositionState();       // live: no scrubber
+    else {
+      const p = curPos();
+      if (p != null && rec.day != null && Math.abs(p - lastPos) > 900) {
+        lastPos = p;
+        ms.setPositionState({ duration: 86400, playbackRate: paused ? 0 : 1,
+          position: Math.min(86400, Math.max(0, (p - rec.day * 1000) / 1000)) });
+      }
+    }
+  } catch (e) {}
+}
+setInterval(syncMedia, 1000);
+// The OS's own controls (iPhone's full-screen player, picture-in-picture, the macOS menu bar) pause and play the
+// <video> element directly; treat that like our buttons. Ignore what the page itself causes (stream switches,
+// the browser pausing a hidden tab).
+const hooked = new WeakSet();
+setInterval(() => {
+  const el = vid(); if (!el || hooked.has(el)) return; hooked.add(el);
+  el.addEventListener('pause', () => { if (!document.hidden && Date.now() - lastSwitch > 1500 && (v.ws || v.pc)) userPause(); });
+  el.addEventListener('play', () => { if (Date.now() - lastSwitch > 1500 && (rec.on ? rec.paused : livePaused)) userPlay(); });
+  const pipChanged = () => { v.background = rec.on || inPip(); $('pip').classList.toggle('on', inPip()); };
+  el.addEventListener('enterpictureinpicture', pipChanged); el.addEventListener('leavepictureinpicture', pipChanged);
+  el.addEventListener('webkitpresentationmodechanged', pipChanged);
+  $('pip').hidden = !(document.pictureInPictureEnabled || el.webkitSupportsPresentationMode?.('picture-in-picture'));
+}, 500);
+function inPip() {
+  const el = vid();
+  return !!el && (document.pictureInPictureElement === el || el.webkitPresentationMode === 'picture-in-picture');
+}
+// Picture in picture: the camera floats over other apps; the player must not hang up when the page is hidden.
+$('pip').addEventListener('click', async () => {
+  const el = vid(); if (!el) return;
+  try {
+    if (inPip()) { if (document.exitPictureInPicture) await document.exitPictureInPicture(); else el.webkitSetPresentationMode('inline'); }
+    else { v.background = true; if (el.requestPictureInPicture) await el.requestPictureInPicture(); else el.webkitSetPresentationMode('picture-in-picture'); }
+  } catch (e) { toast('Picture in picture not available', true); }
+});
+
+if (location.hash === '#recordings') { $('view-rec').checked = true; setView('rec'); }
+
+// ---------- settings ----------
+let toastT;
+function toast(msg, err) { const t = $('toast'); t.textContent = msg; t.classList.toggle('err', !!err); t.classList.add('show');
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 2200); }
+async function set(key, value, el) {
+  if (el) el.disabled = true;
+  try { await api('/api/set', { key, value }); toast('Saved'); }
+  catch (e) { toast('Not saved: ' + e.message, true); load(); }
+  if (el) el.disabled = false;
+}
+const sliders = ['brightness', 'contrast', 'color_saturation', 'sharpness', 'mic'];
+sliders.forEach(k => {
+  const r = $(k), o = r.nextElementSibling;
+  r.addEventListener('input', () => { o.textContent = r.value; });
+  r.addEventListener('change', () => set(k, +r.value));        // on release, not on every pixel of the drag
+});
+['flip', 'osd_clock', 'osd_12h', 'osd_week', 'recording'].forEach(k => $(k).addEventListener('change', e => set(k, e.target.checked, e.target)));
+document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => set('mode', r.value)));
+document.querySelectorAll('input[name=pf]').forEach(r => r.addEventListener('change', () => set('power_freq', +r.value)));
+$('osd_save').addEventListener('click', () => set('osd_text', $('osd_text').value.trim(), $('osd_save')));
+$('osd_text').addEventListener('keydown', e => { if (e.key === 'Enter') $('osd_save').click(); });
+
+let armed = null;
+$('reboot').addEventListener('click', async () => {
+  const b = $('reboot');
+  if (!armed) { b.classList.add('armed'); b.textContent = 'Tap again to reboot';
+    armed = setTimeout(() => { armed = null; b.classList.remove('armed'); b.textContent = 'Reboot camera'; }, 4000); return; }
+  clearTimeout(armed); armed = null; b.classList.remove('armed'); b.disabled = true; b.textContent = 'Rebooting…';
+  try { await api('/api/reboot', {}); toast('Camera rebooting'); } catch (e) { toast('Reboot failed', true); }
+  setTimeout(() => { b.disabled = false; b.textContent = 'Reboot camera'; load(); }, 60000);
+});
+
+async function load() {
+  let s;
+  try { s = await api('/api/state'); } catch (e) { toast('Camera not answering', true); return; }
+  const p = s.picture;
+  document.querySelectorAll('input[name=mode]').forEach(r => r.checked = r.value === p.mode);
+  document.querySelectorAll('input[name=pf]').forEach(r => r.checked = +r.value === p.power_freq);
+  for (const k of sliders) { const val = k === 'mic' ? s.audio.mic : p[k]; if (val == null) continue;
+    $(k).value = val; $(k).nextElementSibling.textContent = val; }
+  $('flip').checked = p.flip;
+  $('osd_clock').checked = s.overlay.clock; $('osd_12h').checked = s.overlay['12h']; $('osd_week').checked = s.overlay.week;
+  $('osd_text').value = s.overlay.text;
+  if (s.recording) { $('recording').checked = s.recording.mode === 'continuous'; $('recording').disabled = !s.recording.card;
+    $('rec-hint').hidden = s.recording.mode !== 'scheduled'; }
+  const st = s.status, rows = [['Model', `${st.model} · sensor ${st.sensor}`], ['Firmware', st.firmware], ['Network', st.network],
+    ['Camera clock', st.camera_clock], ['Server clock', st.pi_clock], ['SD card', st.sd_card], ['Cloud', st.cloud]];
+  $('status').replaceChildren(...rows.flatMap(([k, val]) => [Object.assign(document.createElement('dt'), { textContent: k }),
+    Object.assign(document.createElement('dd'), { textContent: val })]));
+  requestAnimationFrame(() => document.body.classList.add('ready'));   // animate switches only after the first paint
+}
+load();
+</script>
+</body>
+</html>

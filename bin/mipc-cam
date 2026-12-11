@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""mipc-cam: live view, a modern control page and SD-card playback for old MIPC-platform IP cameras
+(sold as Vimtag and under other names), without the vendor cloud or the dead NPAPI/Flash plugin.
+https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
+
+  mipc-cam url [p0|p1]                 print a fresh one-shot RTMP URL for the live stream (p0 main, p1 sub)
+  mipc-cam relay p0|p1 {output}        go2rtc exec source: ffmpeg pulls the live RTMP and pushes it to go2rtc
+  mipc-cam replay SLOT {output}        go2rtc exec source for stream <prefix>_recSLOT (1-4): plays the recording
+                                       token that `serve` wrote to $SLOT_DIR/SLOT, paced to real time
+  mipc-cam mp4 TOKEN SECONDS           write SECONDS of SD-card recording from TOKEN to stdout as fragmented MP4
+  mipc-cam days | day YYYY-MM-DD       list recording days / one day's recorded spans (debugging)
+  mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN
+
+Configuration: /etc/mipc-cam/camera.env (or $MIPC_CAM_ENV), KEY=VALUE lines; see config/camera.env.example.
+Needs: Python 3.9+, ffmpeg, and `pip install mipc-camera-client-local` (an independent client for the camera's
+local "ccm" API). How the recordings part works: docs/how-it-works.md and docs/breakthrough.md."""
+import bisect
+import collections
+import ctypes
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+
+def _load_cfg():
+    path = os.environ.get('MIPC_CAM_ENV', '/etc/mipc-cam/camera.env')
+    env = {}
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.split('#', 1)[0].strip()
+            if '=' in line:
+                k, v = line.split('=', 1)
+                env[k.strip()] = v.strip().strip('"\'')
+    get = lambda k, d=None: os.environ.get(k, env.get(k, d))
+    return {
+        'hosts': [h.strip() for h in (get('CAM_HOSTS') or '').split(',') if h.strip()],
+        'serial': get('CAM_SERIAL', ''),
+        'password_file': get('CAM_PASSWORD_FILE', '/etc/mipc-cam/password'),
+        'origin': get('VIEWER_ORIGIN', ''),
+        'listen': get('LISTEN', '127.0.0.1:8786'),
+        'go2rtc_api': get('GO2RTC_API', 'http://127.0.0.1:1984/cam/api'),
+        'stream_prefix': get('STREAM_PREFIX', 'camera'),
+        'slot_dir': get('SLOT_DIR', '/run/mipc-cam'),
+    }
+
+
+CFG = _load_cfg()
+SLOT_DIR = CFG['slot_dir']
+
+
+def connect(timeout=6):
+    """Log in to the first camera address that answers (e.g. Wi-Fi, then Ethernet)."""
+    from mipc_camera_client_local import MipcCameraClient
+    if not CFG['hosts'] or not CFG['serial']:
+        sys.exit('set CAM_HOSTS and CAM_SERIAL in camera.env')
+    pw = open(CFG['password_file']).read().strip()
+    last = None
+    for h in CFG['hosts']:
+        try:
+            c = MipcCameraClient(h, timeout=timeout)
+            c.login(CFG['serial'], pw)
+            return c
+        except Exception as e:
+            last = e
+    raise last
+
+
+# ---------------- listing ----------------
+_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.'
+
+
+def _mb64(s):
+    """Port of the camera page's mcodec.b64_2_binary (missing characters count as 0, like JS bit ops on undefined)."""
+    if not s:
+        return b''
+    c = lambda i: _ALPHA.find(s[i]) if i < len(s) and s[i] in _ALPHA else 0
+    l = h = len(s)
+    if s[-1] == '-':
+        h -= 4
+    out, b = bytearray(), 0
+    while b < h:
+        d, e, g, f = c(b), c(b + 1), c(b + 2), c(b + 3)
+        out += bytes([(d << 2 | e >> 4) & 255, (e << 4 | g >> 2) & 255, (g << 6 | f) & 255])
+        b += 4
+    if h != l:
+        d, e = c(b), c(b + 1)
+        out.append((d << 2 | e >> 4) & 255)
+        if b + 2 < len(s) and s[b + 2] != '-':
+            out.append((e << 4 | c(b + 2) >> 2) & 255)
+    return bytes(out)
+
+
+def _num(m, t):
+    """Nibble varint: low 4 bits = extra byte count, high 4 bits = lowest value bits."""
+    n = m[t] & 15
+    v = m[t] >> 4
+    for i in range(n):
+        v |= m[t + 1 + i] << (8 * i + 4)
+    return v, t + 1 + n
+
+
+def _column(s, count):
+    """Port of the page's v(): first value absolute, then blocks of deltas (4-byte count, top bit = one repeated delta)."""
+    m = _mb64(s)
+    if not m:
+        return []
+    v, t = _num(m, 0)
+    out = [v]
+    while t < len(m) and len(out) < count:
+        rep = m[t] >= 128
+        n = int.from_bytes(bytes([m[t] & 127]) + m[t + 1:t + 4], 'big')
+        t += 4
+        if n > count:
+            break
+        if rep:
+            d, t = _num(m, t)
+            out += [out[-1] + d * (k + 1) for k in range(n)][: count - len(out)]
+        else:
+            for _ in range(n):
+                if len(out) >= count:
+                    break
+                d, t = _num(m, t)
+                out.append(out[-1] + d)
+    return out[:count]
+
+
+def segments(sdc):
+    n = sdc.get('record_num') or 0
+    col = {k: _column(sdc.get(k, ''), n) for k in ('cid', 'sid', 'stm', 'etm')}
+    if any(len(v) != n for v in col.values()):
+        raise ValueError('segment list did not decode')
+    return [(col['stm'][i], col['etm'][i], f"{CFG['serial']}_{col['cid'][i]}_{col['sid'][i]}") for i in range(n)]
+
+
+def list_days(c):
+    """Days (camera-local midnight, seconds) that have recordings, newest first."""
+    r = c.call('ccm_box_get', sn=CFG['serial'], flag=2, start_time=0, end_time=0)
+    return sorted({d['date'] - d['date'] % 86400 for d in r.get('date_infos') or []}, reverse=True)
+
+
+def list_day(c, day):
+    """[(start_ms, end_ms, token)] for one day, sorted."""
+    r = c.call('ccm_box_get', sn=CFG['serial'], flag=8, start_time=day * 1000, end_time=(day + 86400) * 1000)
+    return sorted(s for s in segments(r.get('segs_sdc') or {}) if day * 1000 <= s[0] < (day + 86400) * 1000)
+
+
+# ---------------- RTMP (mimics mme.swf) ----------------
+def _s(v): b = v.encode(); return b'\x02' + struct.pack('>H', len(b)) + b
+def _n(v): return b'\x00' + struct.pack('>d', v)
+def _b(v): return b'\x01' + bytes([1 if v else 0])
+def _o(d): return b'\x03' + b''.join(struct.pack('>H', len(k)) + k.encode() + v for k, v in d.items()) + b'\x00\x00\x09'
+NULL = b'\x05'
+
+
+def _chunk(csid, mtype, sid, payload, size=128):
+    out = bytes([csid]) + b'\0\0\0' + len(payload).to_bytes(3, 'big') + bytes([mtype]) + struct.pack('<I', sid) + payload[:size]
+    for i in range(size, len(payload), size):
+        out += bytes([0xC0 | csid]) + payload[i:i + size]
+    return out
+
+
+class _Reader:
+    def __init__(self, s):
+        self.s, self.buf, self.csize, self.prev, self.part = s, b'', 128, {}, {}
+
+    def need(self, n):
+        while len(self.buf) < n:
+            d = self.s.recv(262144)
+            if not d:
+                raise EOFError
+            self.buf += d
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def msg(self):
+        """-> (type, timestamp_ms, payload)"""
+        while True:
+            b0 = self.need(1)[0]
+            fmt, csid = b0 >> 6, b0 & 63
+            if csid == 0:
+                csid = 64 + self.need(1)[0]
+            elif csid == 1:
+                x = self.need(2); csid = 64 + x[0] + 256 * x[1]
+            p = self.prev.setdefault(csid, {'abs': 0, 'delta': 0, 'len': 0, 'type': 0})
+            ts = int.from_bytes(self.need(3), 'big') if fmt <= 2 else None
+            if fmt <= 1:
+                p['len'] = int.from_bytes(self.need(3), 'big'); p['type'] = self.need(1)[0]
+            if fmt == 0:
+                self.need(4)
+            if ts == 0xFFFFFF:
+                ts = int.from_bytes(self.need(4), 'big')
+            starting = not self.part.get(csid)
+            if fmt == 0:
+                p['abs'], p['delta'] = ts, 0
+            elif fmt in (1, 2):
+                p['delta'] = ts; p['abs'] += ts
+            elif starting:
+                p['abs'] += p['delta']
+            have = self.part.get(csid, b'') + self.need(min(self.csize, p['len'] - len(self.part.get(csid, b''))))
+            if len(have) < p['len']:
+                self.part[csid] = have
+                continue
+            self.part[csid] = b''
+            if p['type'] == 1:
+                self.csize = struct.unpack('>I', have[:4])[0] & 0x7FFFFFFF
+            return p['type'], p['abs'], have
+
+
+def _amf_strings(p):
+    out, i = [], 0
+    while (i := p.find(b'\x02', i)) >= 0 and i + 3 <= len(p):
+        n = struct.unpack('>H', p[i + 1:i + 3])[0]; s = p[i + 3:i + 3 + n]
+        if n and all(32 <= ch < 127 for ch in s):
+            out.append(s.decode()); i += 3 + n
+        else:
+            i += 1
+    return out
+
+
+AHEAD_HIGH_MS, AHEAD_LOW_MS = 20000, 8000      # paced playback: pause the camera this far ahead, resume at this
+
+
+def replay_flv(url, out, max_ms=None, paced=False):
+    """Connect like mme.swf and write the recording to `out` as FLV until max_ms of media or the camera stops.
+
+    paced=False: write as fast as the camera sends (~4-5x real time; downloads).
+    paced=True: `out` is read at real time (ffmpeg -re). Never make the camera wait on TCP: when it has to, it sends
+    slower than real time. Instead read at full speed into memory on this thread, feed `out` from another one, and
+    use the camera's own pause/play controls (what the old player's buttons sent) to keep 8-20 s buffered."""
+    host, port = url.split('//')[1].split('/')[0].split(':')
+    app, sid = url.split('/')[3], url.split('/')[4]
+    s = socket.create_connection((host, int(port)), timeout=15)
+    send_lock = threading.Lock()
+
+    def send(b):
+        with send_lock:
+            s.sendall(b)
+
+    def ctrl(sub):
+        send(_chunk(3, 20, 0, _s('ctrl') + _n(0) + NULL + _o({'sub_type': _s(sub), 'data': _o({})})))
+
+    q, cond = collections.deque(), threading.Condition()
+    state = {'recv_ts': 0, 'sent_ts': 0, 'paused': False, 'done': False, 'err': None}
+
+    def writer():
+        try:
+            while True:
+                with cond:
+                    while not q and not state['done']:
+                        cond.wait()
+                    if not q:
+                        return
+                    tag, ts = q.popleft()
+                out.write(tag)                                  # blocks at real time (ffmpeg -re)
+                with cond:
+                    state['sent_ts'] = ts
+                    if state['paused'] and state['recv_ts'] - ts < AHEAD_LOW_MS:
+                        state['paused'] = False
+                        ctrl('play')
+        except Exception as e:                                  # viewer gone (go2rtc closed ffmpeg): stop reading too
+            state['err'] = e
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    wt = threading.Thread(target=writer, daemon=True) if paced else None
+
+    def emit(tag, ts):
+        if not paced:
+            return out.write(tag)
+        with cond:
+            q.append((tag, ts))
+            state['recv_ts'] = ts
+            if not state['paused'] and ts - state['sent_ts'] > AHEAD_HIGH_MS:
+                state['paused'] = True
+                ctrl('pause')
+            cond.notify()
+
+    try:
+        send(b'\x03' + b'\0' * 8 + os.urandom(1528))
+        r = _Reader(s); r.need(1); s1 = r.need(1536); r.need(1536); send(s1)
+        send(_chunk(3, 20, 0, _s('connect') + _n(1) + _o({
+            'app': _s(app), 'flashVer': _s('WIN 10,0,2,54'), 'tcUrl': _s(f'rtmp://{host}:{port}/{app}'), 'fpad': _b(False),
+            'capabilities': _n(239), 'audioCodecs': _n(3575), 'videoCodecs': _n(252), 'videoFunction': _n(1),
+            'objectEncoding': _n(0)})))
+        emit(b'FLV\x01\x05\0\0\0\x09\0\0\0\0', 0)
+        if wt:
+            wt.start()
+        stage, first, acked, got = 'connect', None, 0, 0
+        while True:
+            try:
+                t, ts, p = r.msg()
+            except socket.timeout:
+                if state['paused']:                             # nothing arrives while paused: that's expected
+                    continue
+                raise
+            got += len(p)
+            if got - acked > 1_000_000:                         # window acknowledgement (server asked for 2.5 MB)
+                send(_chunk(2, 3, 0, struct.pack('>I', got & 0xFFFFFFFF))); acked = got
+            if t == 20:
+                st = _amf_strings(p)
+                if stage == 'connect' and st[:1] == ['_result']:
+                    send(_chunk(3, 20, 0, _s('createStream') + _n(2) + NULL)); stage = 'create'
+                elif stage == 'create' and st[:1] == ['_result']:
+                    send(_chunk(2, 4, 0, struct.pack('>HII', 3, 1, 100)))              # SetBufferLength 100 ms
+                    send(_chunk(8, 20, 1, _s('play') + _n(0) + NULL + _s(sid) + _n(-2) + _n(-1) + _b(False)))
+                    stage = 'play'
+                elif 'NetStream.Play.Start' in st:
+                    ctrl('play')                                # the step ffmpeg can't do: without it, no data
+                elif any(x.startswith('NetStream.Play.') and x.endswith(('Stop', 'Complete', 'Failed', 'StreamNotFound')) for x in st):
+                    return
+            elif t in (8, 9):
+                if first is None:
+                    first = ts
+                if max_ms is not None and ts - first > max_ms:
+                    return
+                emit(bytes([t]) + len(p).to_bytes(3, 'big') + (ts & 0xFFFFFF).to_bytes(3, 'big') + bytes([ts >> 24 & 255])
+                     + b'\0\0\0' + p + (11 + len(p)).to_bytes(4, 'big'), ts)
+    except (EOFError, OSError):
+        if state['err'] is None and not paced:
+            raise
+    finally:
+        if wt and wt.is_alive():
+            with cond:
+                state['done'] = True
+                cond.notify()
+            wt.join()                                           # let the viewer play out what is buffered
+        s.close()
+
+
+def _die_with_parent():
+    ctypes.CDLL('libc.so.6').prctl(1, signal.SIGTERM)          # PR_SET_PDEATHSIG: go2rtc kills us -> ffmpeg goes too
+
+
+def _pipe(url, ff_args, max_ms=None, paced=False):
+    ff = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', *ff_args],
+                          stdin=subprocess.PIPE, preexec_fn=_die_with_parent)
+    try:
+        replay_flv(url, ff.stdin, max_ms, paced)
+    except (BrokenPipeError, OSError, EOFError):
+        pass
+    finally:
+        try:
+            ff.stdin.close()
+        except OSError:
+            pass
+    return ff.wait()
+
+
+# ---------------- HTTP API for the viewer (mipc-cam serve) ----------------
+# Put it behind a reverse proxy that only your LAN can reach (see config/nginx). Every request must carry
+# X-Cam: 1 and come from VIEWER_ORIGIN (same-origin fetches), so other sites can't drive it from a browser.
+# Deliberately NOT exposed: password, Wi-Fi/network, firmware upgrade, factory reset, cloud pairing.
+STEP, SPEED = 12, 30
+MOVES = {'left': (-STEP, 0), 'right': (STEP, 0), 'up': (0, STEP), 'down': (0, -STEP)}
+_lock = threading.Lock()
+_client = None
+
+
+def with_cam(fn):
+    """Run fn(camera) on the shared login; on failure log in again once (expired session, camera rebooted)."""
+    global _client
+    with _lock:
+        for attempt in (1, 2):
+            try:
+                if _client is None:
+                    _client = connect(timeout=4)
+                return fn(_client)
+            except Exception:
+                _client = None
+                if attempt == 2:
+                    raise
+
+
+def _lvl(v):
+    if type(v) is not int or not 0 <= v <= 100:
+        raise ValueError('expected 0-100')
+    return v
+
+
+def _bool(v):
+    if type(v) is not bool:
+        raise ValueError('expected true/false')
+    return v
+
+
+def _one_of(*ok):
+    def check(v):
+        if v not in ok:
+            raise ValueError('expected one of ' + ', '.join(map(str, ok)))
+        return v
+    return check
+
+
+def _osd_text(v):
+    if not isinstance(v, str) or len(v) > 24 or not re.fullmatch(r'[ -~]*', v):
+        raise ValueError('up to 24 plain characters')
+    return v
+
+
+SETTERS = {
+    'mode':             (_one_of('auto', 'day', 'night'), lambda c, v: c.update_imaging(mode=v)),
+    'brightness':       (_lvl, lambda c, v: c.update_imaging(brightness=v)),
+    'contrast':         (_lvl, lambda c, v: c.update_imaging(contrast=v)),
+    'color_saturation': (_lvl, lambda c, v: c.update_imaging(color_saturation=v)),
+    'sharpness':        (_lvl, lambda c, v: c.update_imaging(sharpness=v)),
+    'flip':             (_bool, lambda c, v: c.set_flip(v)),
+    'power_freq':       (_one_of(0, 1), lambda c, v: c.update_misc(power_freq=v)),   # raw firmware value
+    'osd_clock':        (_bool, lambda c, v: c.update_osd(date={'date_enable': int(v), 'time_enable': int(v)})),
+    'osd_12h':          (_bool, lambda c, v: c.update_osd(date={'enable_12h': int(v)})),
+    'osd_week':         (_bool, lambda c, v: c.update_osd(week=int(v))),
+    'osd_text':         (_osd_text, lambda c, v: c.update_osd(text=v, text_enable=int(bool(v)))),
+    'speaker':          (_lvl, lambda c, v: c.set_speaker_level(v)),
+    'mic':              (_lvl, lambda c, v: c.set_microphone_level(v)),
+    'recording':        (_bool, lambda c, v: c.set_recording_mode('continuous' if v else 'off')),   # to the SD card
+}
+
+
+def state():
+    def f(c):
+        info, img, misc, osd = c.get_device_info(), c.get_imaging(), c.get_misc(), c.get_osd()
+        mics, d = c.get_microphones(), c.get_date()
+        disk = next(iter(c.get_disks()), None)
+        nets = [i for i in c.get_network_interfaces() if i.link_status == 'ok']
+        cam_t = '{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}'.format(
+            d['date']['year'], d['date']['mon'], d['date']['day'], d['time']['hour'], d['time']['min'], d['time']['sec'])
+        return {
+            'picture': {k: img.get(k) for k in ('mode', 'brightness', 'contrast', 'color_saturation', 'sharpness')}
+                       | {'flip': bool(misc.get('flip')), 'power_freq': misc.get('power_freq')},
+            'overlay': {'clock': bool(osd['date'].get('date_enable') or osd['date'].get('time_enable')),
+                        '12h': bool(osd['date'].get('enable_12h')), 'week': bool(osd.get('week')),
+                        'text': osd.get('text', '') if osd.get('text_enable') else ''},
+            'audio': {'speaker': c.get_speaker().get('level'), 'mic': mics[0].get('level') if mics else None},
+            'recording': {'mode': c.get_recording_mode() or 'off', 'card': bool(disk)},
+            'status': {'model': (info.get('model') or '').upper(), 'firmware': info.get('img_ver'), 'sensor': info.get('sensor'),
+                       'network': ', '.join(f"{'Wi-Fi' if i.connection == 'wifi' else 'Ethernet'} {i.ip_address}" for i in nets),
+                       'camera_clock': cam_t, 'pi_clock': time.strftime('%Y-%m-%d %H:%M:%S'),
+                       'sd_card': (f"{disk['size'] / 1024:.0f} GB, {'mounted' if disk['stat'] == 'mount' else disk['stat']}, "
+                                   f"recording {c.get_recording_mode() or 'off'}" if disk else 'none'),
+                       'cloud': 'not used'},
+        }
+    return with_cam(f)
+
+
+GAP_MS = 16000                       # the camera's own page joins segments closer than this into one clip
+_day_cache = {}
+_slots = {str(i): 0.0 for i in range(1, 5)}
+_slot_lock = threading.Lock()
+_downloads = threading.Semaphore(1)  # one export at a time: the camera's CPU is small
+
+
+def local_now_ms():
+    """The camera labels recordings with local wall-clock time written as if it were UTC (camera clock = this host's)."""
+    return int((time.time() + time.localtime().tm_gmtoff) * 1000)
+
+
+def is_today(day):
+    return day * 1000 <= local_now_ms() < (day + 86400) * 1000
+
+
+def rec_day(day):
+    if type(day) is not int or day % 86400:
+        raise ValueError('bad day')
+    hit = _day_cache.get(day)
+    if hit and time.time() - hit[0] < (20 if is_today(day) else 600):
+        return hit[1]
+    segs = with_cam(lambda c: list_day(c, day))
+    _day_cache[day] = (time.time(), segs)
+    for d in sorted(_day_cache)[:-6]:
+        _day_cache.pop(d, None)
+    return segs
+
+
+def spans(segs):
+    out = []
+    for s, e, _ in segs:
+        if out and s - out[-1][1] <= GAP_MS:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def seg_at(t):
+    """The segment covering t, or the next one after it on the same day."""
+    if type(t) not in (int, float):
+        raise ValueError('bad time')
+    t = int(t)
+    day = t // 86400000 * 86400
+    segs = rec_day(day)
+    if is_today(day) and (not segs or t > segs[-1][1]):
+        _day_cache.pop(day, None)
+        segs = rec_day(day)
+    i = max(0, bisect.bisect_right([s[0] for s in segs], t) - 1)
+    for s in segs[i:]:
+        if s[1] > t:
+            return s
+    raise LookupError('no recording at or after that time')
+
+
+def free_slot():
+    """A playback slot nobody is watching, least recently handed out (a seek never lands on a running stream)."""
+    try:
+        with urllib.request.urlopen(CFG['go2rtc_api'] + '/streams', timeout=3) as r:
+            st = json.load(r)
+    except Exception:
+        st = {}
+    busy = {k for k in _slots if (st.get(f"{CFG['stream_prefix']}_rec{k}") or {}).get('consumers')}
+    with _slot_lock:
+        k = min(_slots, key=lambda k: (k in busy, _slots[k]))
+        _slots[k] = time.time()
+        return k
+
+
+def rec_play(t):
+    s = seg_at(t)
+    k = free_slot()
+    with open(f'{SLOT_DIR}/{k}', 'w') as f:
+        f.write(s[2])
+    return {'src': f"{CFG['stream_prefix']}_rec{k}", 'start_ms': s[0]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def allowed(self, method):
+        if self.headers.get('X-Cam') != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin':
+            return False
+        o = self.headers.get('Origin')
+        return (CFG['origin'] and o == CFG['origin']) or (method == 'GET' and o is None)
+
+    def body(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        if n > 4096:
+            raise ValueError('too large')
+        return json.loads(self.rfile.read(n) or b'{}')
+
+    def fail(self, e):
+        if isinstance(e, LookupError) and not isinstance(e, KeyError):
+            return self.reply(404, {'ok': False, 'err': str(e)})
+        code = 400 if isinstance(e, (ValueError, KeyError, TypeError)) else 502
+        return self.reply(code, {'ok': False, 'err': str(e) if code == 400 else type(e).__name__})
+
+    def do_POST(self):
+        u = urlsplit(self.path)
+        q = parse_qs(u.query)
+        if not self.allowed('POST'):
+            return self.reply(403, {'ok': False})
+        try:
+            if u.path == '/api/ptz':
+                d = q.get('d', [''])[0]
+                if d not in MOVES:
+                    raise ValueError('bad direction')
+                with_cam(lambda c: c.control_ptz(*MOVES[d], speed_x=SPEED, speed_y=SPEED))
+                return self.reply(200, {'ok': True})
+            if u.path == '/api/set':
+                b = self.body()
+                check, apply = SETTERS[b['key']]
+                v = check(b['value'])
+                with_cam(lambda c: apply(c, v))
+                return self.reply(200, {'ok': True})
+            if u.path == '/api/reboot':
+                with_cam(lambda c: c.reboot())
+                return self.reply(200, {'ok': True})
+            if u.path == '/api/rec/play':
+                return self.reply(200, {'ok': True} | rec_play(self.body()['t']))
+        except Exception as e:
+            return self.fail(e)
+        return self.reply(404, {'ok': False})
+
+    def do_GET(self):
+        u = urlsplit(self.path)
+        q = parse_qs(u.query)
+        if u.path == '/api/rec/download':
+            return self.download(q)
+        if u.path not in ('/api/state', '/api/rec/days', '/api/rec/day'):
+            return self.reply(404, {'ok': False})
+        if not self.allowed('GET'):
+            return self.reply(403, {'ok': False})
+        try:
+            if u.path == '/api/state':
+                return self.reply(200, {'ok': True} | state())
+            if u.path == '/api/rec/days':
+                return self.reply(200, {'ok': True, 'days': with_cam(list_days), 'now_ms': local_now_ms()})
+            day = int(q.get('d', [''])[0])
+            segs = rec_day(day)
+            return self.reply(200, {'ok': True, 'day': day, 'spans': spans(segs), 'segments': len(segs),
+                                    'now_ms': local_now_ms()})
+        except Exception as e:
+            return self.fail(e)
+
+    def download(self, q):
+        # a plain link, so the browser streams the file to disk: no custom header, but marked same-origin
+        if self.headers.get('Sec-Fetch-Site') != 'same-origin' or self.headers.get('Origin') not in (None, CFG['origin']):
+            return self.reply(403, {'ok': False})
+        try:
+            t, dur = int(q['t'][0]), int(q['dur'][0])
+            if not 1 <= dur <= 1800:
+                raise ValueError('1-1800 seconds')
+            s = seg_at(t)
+        except Exception as e:
+            return self.fail(e)
+        if not _downloads.acquire(timeout=1):
+            return self.reply(429, {'ok': False, 'err': 'another download is running'})
+        p = None
+        try:
+            secs = dur + (max(0, t - s[0]) + 999) // 1000      # segments start up to 8 s before t
+            p = subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), 'mp4', s[2], str(secs)], stdout=subprocess.PIPE)
+            name = 'camera-' + time.strftime('%Y-%m-%d-%H%M%S', time.gmtime(s[0] / 1000)) + '.mp4'
+            self.send_response(200)
+            self.send_header('Content-Type', 'video/mp4')
+            self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            while chunk := p.stdout.read(65536):
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if p and p.poll() is None:
+                p.terminate()
+            if p:
+                p.wait()
+            _downloads.release()
+            self.close_connection = True
+
+    def log_message(self, *a):
+        pass
+
+
+def serve():
+    host, port = CFG['listen'].rsplit(':', 1)
+    os.makedirs(SLOT_DIR, exist_ok=True)
+    print(f'mipc-cam: listening on {host}:{port}', flush=True)
+    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+
+
+# ---------------- commands ----------------
+def main():
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    a = sys.argv[1:]
+    cmd = a[0] if a else ''
+    if cmd == 'url':
+        print(connect().get_stream_url(a[1] if len(a) > 1 else 'p0'))
+    elif cmd == 'relay' and len(a) == 3:
+        # ffmpeg reads the live RTMP fine; go2rtc's own RTMP client stalled on this camera after pan/tilt moves
+        url = connect(timeout=4).get_stream_url(a[1])
+        os.execv('/usr/bin/ffmpeg', ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts', '-i', url,
+                                     '-c', 'copy', '-rtsp_transport', 'tcp', '-f', 'rtsp', a[2]])
+    elif cmd == 'replay' and len(a) == 3:
+        if a[1] not in _slots:
+            sys.exit('slot must be 1-4')
+        token = open(f'{SLOT_DIR}/{a[1]}').read().strip()
+        url = connect().get_playback_url(token, protocol='rtmp')
+        # -re plays the buffered recording out at real time (replay_flv keeps the camera 8-20 s ahead)
+        sys.exit(_pipe(url, ['-re', '-fflags', '+genpts', '-f', 'flv', '-i', 'pipe:0', '-c', 'copy',
+                             '-rtsp_transport', 'tcp', '-f', 'rtsp', a[2]], paced=True))
+    elif cmd == 'mp4' and len(a) == 3:
+        token, secs = a[1], int(a[2])
+        if not (token.startswith(CFG['serial'] + '_') and 1 <= secs <= 3600):
+            sys.exit('bad token or length')
+        url = connect().get_playback_url(token, protocol='rtmp')
+        sys.exit(_pipe(url, ['-fflags', '+genpts', '-f', 'flv', '-i', 'pipe:0', '-c', 'copy', '-t', str(secs),
+                             '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
+                       max_ms=secs * 1000 + 2000))
+    elif cmd == 'days':
+        for d in list_days(connect()):
+            print(time.strftime('%Y-%m-%d', time.gmtime(d)))
+    elif cmd == 'day' and len(a) == 2:
+        import calendar
+        day = calendar.timegm(time.strptime(a[1], '%Y-%m-%d'))
+        segs = list_day(connect(), day)
+        f = lambda ms: time.strftime('%H:%M:%S', time.gmtime(ms / 1000))
+        for s, e in spans(segs):
+            print(f'{f(s)} - {f(e)}')
+        print(f'{len(segs)} segments')
+    elif cmd == 'serve':
+        serve()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

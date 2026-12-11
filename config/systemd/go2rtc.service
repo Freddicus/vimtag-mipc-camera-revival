@@ -1,0 +1,20 @@
+# /etc/systemd/system/go2rtc.service: go2rtc as the same user as mipc-cam (download the binary from
+# https://github.com/AlexxIT/go2rtc/releases to /usr/local/bin/go2rtc)
+[Unit]
+Description=go2rtc for the MIPC camera
+After=network-online.target mipc-cam.service
+Wants=network-online.target
+
+[Service]
+User=mipccam
+Group=mipccam
+ExecStart=/usr/local/bin/go2rtc -config /etc/mipc-cam/go2rtc.yaml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

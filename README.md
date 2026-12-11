@@ -1,0 +1,164 @@
+# Old Vimtag camera? Live view, settings and SD-card playback in any browser
+
+You have an older **Vimtag** IP camera, or another camera built on the same **MIPC** platform (it was sold under
+several names). Its built-in web page wants you to install a browser plugin or Flash, which no browser has run for
+years. The vendor app still works, but only through the vendor's cloud. And the recordings on its SD card seem
+unreachable without that app.
+
+This project brings the camera back with no cloud and no plugin:
+
+- **Live view in any browser:** iPhone, iPad, Mac, Windows, Android. It uses WebRTC, so the delay is a fraction of
+  a second, and falls back to MSE where WebRTC can't connect. HD and SD streams, sound, snapshots, full screen and
+  picture in picture.
+- **A modern control page:** pan/tilt, day/night, picture settings, flip, on-screen clock and caption, microphone
+  level, and a status card. Dangerous settings (password, Wi-Fi, firmware, factory reset, cloud pairing) are
+  deliberately left out.
+- **Playback of the camera's own SD-card recordings:** a day picker, a 24-hour and a 1-hour timeline, skip and
+  pause, and **Save** as MP4. The recordings come straight off the card in the camera. Nothing is re-recorded.
+- **Your OS's media controls:** Now Playing on the lock screen and in Control Center, keyboard media keys, AirPods,
+  and the skip buttons in the picture-in-picture window.
+
+> **Not affiliated with Vimtag or MIPC.** This is one owner's write-up, shared in case it helps. Tested with a
+> Vimtag F130 on firmware v4.4.1.1704141742, served from a Raspberry Pi 5 with go2rtc 1.10 (December 2026). Other
+> models on the same platform should behave the same way; reports are welcome.
+
+**The bonus section, [How we broke through](docs/breakthrough.md),** tells how the SD-card playback was cracked:
+the dead ends, the 2016 browser plugin, the Flash player the camera still serves, and the one undocumented command
+that makes the camera start sending video.
+
+## Is this your camera?
+
+It's probably the same platform if most of these are true:
+
+- The camera's own web page (`http://<camera-ip>/`) says you need a **plugin** called **mme** or **npmme**, or
+  Adobe Flash, to see video.
+- The page's requests go to paths starting with **`/ccm/`**.
+- The camera listens on **TCP port 7010** (RTMP).
+- The vendor app is **Vimtag**, or another app built on MIPC.
+
+## What you need
+
+- The camera on your **LAN**, with a fixed IP address (a DHCP reservation), its **device ID** (on the label under
+  the camera, and in the app) and its **admin password**.
+- An always-on **Linux machine** on the same network, such as a Raspberry Pi 4/5, a mini PC or a NAS that runs
+  Linux. It needs Python 3.9 or newer, **ffmpeg** and **[go2rtc](https://github.com/AlexxIT/go2rtc)**.
+- A **reverse proxy** with HTTPS that only your LAN (and VPN) can reach. The example uses nginx.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    B["Browser<br/>(viewer page)"] -- "HTTPS: page, /api/, /cam/ websocket" --> P["nginx<br/>(LAN only)"]
+    B -. "WebRTC media, UDP 8555" .-> G
+    P -- "/cam/ (whitelisted)" --> G["go2rtc"]
+    P -- "/api/" --> M["mipc-cam serve"]
+    G -- "runs: mipc-cam relay / replay" --> C["Camera"]
+    M -- "ccm API: settings, recording lists" --> C
+```
+
+- **go2rtc** turns the camera's streams into WebRTC and MSE for browsers. To get video, it runs `mipc-cam relay`
+  (live) and `mipc-cam replay` (recordings), which talk to the camera.
+- **`mipc-cam serve`** is a small API for the viewer page: settings, pan/tilt and recording lists. It also picks
+  which playback slot plays which recording.
+- **nginx** serves the page and passes only a whitelisted part of go2rtc to browsers. go2rtc's full API can add
+  streams and run programs, so a browser must never reach it.
+
+## Set it up
+
+### 1. Keep the camera on your LAN
+
+Give the camera a DHCP reservation. If your router can block a device's internet access, block it for the camera.
+Nothing here needs the cloud, and these cameras haven't had security updates in years.
+
+### 2. Install mipc-cam
+
+```sh
+sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin mipccam
+sudo apt install ffmpeg python3-venv
+sudo python3 -m venv /opt/mipc-cam
+sudo /opt/mipc-cam/bin/pip install mipc-camera-client-local
+sudo install -m 755 bin/mipc-cam /opt/mipc-cam/bin/mipc-cam
+sudo sed -i '1s|.*|#!/opt/mipc-cam/bin/python -I|' /opt/mipc-cam/bin/mipc-cam
+sudo ln -s /opt/mipc-cam/bin/mipc-cam /usr/local/bin/mipc-cam
+```
+
+[`mipc-camera-client-local`](https://pypi.org/project/mipc-camera-client-local/) is an independent Python client
+for the camera's local API. mipc-cam uses it to log in and change settings.
+
+### 3. Configure it
+
+```sh
+sudo mkdir -p /etc/mipc-cam
+sudo cp config/camera.env.example /etc/mipc-cam/camera.env    # then edit it
+sudo sh -c 'printf %s "YOUR-CAMERA-PASSWORD" > /etc/mipc-cam/password'
+sudo chown root:mipccam /etc/mipc-cam/camera.env /etc/mipc-cam/password
+sudo chmod 640 /etc/mipc-cam/camera.env /etc/mipc-cam/password
+```
+
+Check that it can reach the camera:
+
+```sh
+sudo -u mipccam mipc-cam url p1     # prints rtmp://<camera>:7010/live/...
+sudo -u mipccam mipc-cam days       # days with recordings on the SD card
+```
+
+### 4. Run go2rtc and the API
+
+```sh
+sudo cp config/go2rtc/go2rtc.yaml /etc/mipc-cam/go2rtc.yaml          # set your machine's LAN IP in it
+sudo cp config/systemd/*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now mipc-cam go2rtc
+```
+
+### 5. Serve the page
+
+```sh
+sudo mkdir -p /var/www/mipc-cam
+sudo cp web/index.html /var/www/mipc-cam/
+sudo cp config/nginx/mipc-cam.conf /etc/nginx/sites-available/     # set your host name, cert and LAN ranges
+sudo ln -s ../sites-available/mipc-cam.conf /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Set `VIEWER_ORIGIN` in `camera.env` to the page's exact origin (for example `https://cam.home.example`), then
+restart `mipc-cam`. The page needs HTTPS: browsers only allow WebRTC, the clipboard and media controls on secure
+pages. A certificate from your usual ACME client works, or use your home CA.
+
+### 6. Turn on SD-card recording
+
+Turn on **Record to SD card** in the page's Camera card. That sets the camera to record continuously. (A weekly
+schedule made in the vendor app also works; the page tells you if one is set.) The camera writes 8-second segments
+to its card and overwrites the oldest when it's full. At about 9 MB a minute (1080p plus audio), a 32 GB card holds roughly two days.
+
+## Using it
+
+Open the page. **Live** shows the camera with the pan/tilt pad. **Recordings** starts playing the last minute.
+
+- Tap or drag on the **day** bar to jump to a time, and the **hour** bar for precision. Blue is recorded, and the
+  hatched area is the future.
+- **−30s / pause / +30s** sit on the video, so they're there in full screen too. ← and → skip, Space pauses.
+- **⬇ Save** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
+  faster than real time, so a minute takes about 15 seconds.
+- Turn **Sound on** and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
+  time-of-day scrubber (recordings).
+- If playback catches up with the present, the page switches to live.
+
+**Is this safe?** Everything stays on your network. The API answers only same-origin requests from your viewer
+page. The proxy refuses everything of go2rtc's except video for the six known stream names. And settings that
+could lock you out or brick the camera aren't exposed at all.
+
+**15 fps?** That's the camera's firmware limit for the main stream (the sub stream is about 5 fps). Nothing here
+re-encodes video.
+
+## More detail
+
+- [How it works: the camera's API, its recordings index and its replay protocol](docs/how-it-works.md)
+- [How we broke through: the story of cracking SD-card playback](docs/breakthrough.md)
+- [Troubleshooting](docs/troubleshooting.md)
+
+## License
+
+Code and configuration: [MIT](https://github.com/Freddicus/vimtag-mipc-camera-revival/blob/main/LICENSE). Text:
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Reports from other models and firmware versions are
+welcome as issues or pull requests.

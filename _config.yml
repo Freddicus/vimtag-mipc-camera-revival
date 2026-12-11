@@ -1,0 +1,9 @@
+# GitHub Pages: publish from the main branch, root folder. README.md becomes the home page.
+title: Old Vimtag camera, revived
+description: Live view, a modern control page and SD-card playback for old Vimtag / MIPC cameras, in any browser, without the cloud or the dead plugin.
+theme: jekyll-theme-cayman
+exclude:
+  - bin
+  - web
+  - config
+  - LICENSE

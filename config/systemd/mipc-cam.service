@@ -1,0 +1,23 @@
+# /etc/systemd/system/mipc-cam.service: the viewer's API (settings, pan/tilt, recordings)
+[Unit]
+Description=mipc-cam API for the camera viewer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mipccam
+Group=mipccam
+ExecStart=/usr/local/bin/mipc-cam serve
+Restart=on-failure
+RestartSec=5
+# playback slot files live in RAM: /run/mipc-cam (go2rtc, same user, reads them)
+RuntimeDirectory=mipc-cam
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
