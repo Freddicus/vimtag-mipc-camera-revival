@@ -1,0 +1,12 @@
+# /etc/systemd/system/mipc-cam-clock.timer: hourly. A camera kept off the internet can't reach NTP, and its clock
+# drifts; the recordings are indexed by it, so keep it in step with this machine.
+[Unit]
+Description=Hourly: set the camera's clock from this machine's
+
+[Timer]
+OnCalendar=*-*-* *:17:00
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

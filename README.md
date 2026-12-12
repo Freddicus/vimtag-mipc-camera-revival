@@ -17,8 +17,9 @@ This project brings the camera back with no cloud and no plugin:
   that show at a glance what's recorded, a 1-hour timeline, skip and pause, and **Save** as MP4. The recordings
   come straight off the card in the camera. Nothing is re-recorded.
 - **Buffer ahead (optional switch):** recordings load the way videos used to on a slow connection. The server
-  pulls from the camera about four times faster than real time into its memory, and the player's own scrubber
-  shows the hour filling in ahead of you. Seeking within what has loaded is instant.
+  pulls the hour from the camera in short chunks, faster than real time and starting with the part you're
+  watching and the parts just before and after it. The player's own scrubber shows what has loaded, and skipping
+  15 seconds either way is instant.
 - **Optional activity markers:** a small detector on the server watches the live picture and marks people,
   vehicles, animals and other motion on the timelines, with a thumbnail of each and buttons to jump between them.
   It runs on the CPU and stays on your network.
@@ -61,8 +62,9 @@ flowchart LR
     P -- "/api/" --> M["mipc-cam serve"]
     G -- "runs: mipc-cam relay / replay" --> C["Camera"]
     M -- "ccm API: settings, recording lists" --> C
-    M -- "buffer ahead: replay at full speed" --> C
-    M -- "growing MP4 (/api/rec/buf.mp4)" --> R[("RAM buffer<br/>(/tmp)")]
+    M -- "buffer ahead: 2 replays at full speed" --> C
+    M -- "~24 s chunks, nearest first" --> R[("RAM buffer<br/>(/tmp)")]
+    R -. "chunk MP4s (/api/rec/buf.mp4)" .-> B
     G -- "sub stream" --> D["mipc-detect<br/>(optional)"]
     D -. "events, thumbnails" .-> M
 ```
@@ -71,7 +73,7 @@ flowchart LR
   (live) and `mipc-cam replay` (recordings), which talk to the camera.
 - **`mipc-cam serve`** is a small API for the viewer page: settings, pan/tilt and recording lists. It also picks
   which playback slot plays which recording. With **Buffer ahead** on, it pulls the recording itself at full
-  speed into a RAM buffer and streams that to the page instead, with no go2rtc involved.
+  speed into a RAM buffer, chunk by chunk, and streams the chunks to the page instead, with no go2rtc involved.
 - **`mipc-detect`** (optional) watches the sub stream and stores activity events that `mipc-cam serve` hands to
   the page.
 - **nginx** serves the page and passes only a whitelisted part of go2rtc to browsers. go2rtc's full API can add
@@ -109,6 +111,9 @@ sudo chown root:mipccam /etc/mipc-cam/camera.env /etc/mipc-cam/password
 sudo chmod 640 /etc/mipc-cam/camera.env /etc/mipc-cam/password
 ```
 
+`EMBED_ORIGIN` is optional. Set it if a dashboard of yours embeds the viewer or has a camera tile with arrows
+(see [Troubleshooting](docs/troubleshooting.md#embedding-the-viewer-in-a-dashboard)).
+
 Check that it can reach the camera:
 
 ```sh
@@ -120,10 +125,13 @@ sudo -u mipccam mipc-cam days       # days with recordings on the SD card
 
 ```sh
 sudo cp config/go2rtc/go2rtc.yaml /etc/mipc-cam/go2rtc.yaml          # set your machine's LAN IP in it
-sudo cp config/systemd/*.service /etc/systemd/system/
+sudo cp config/systemd/*.service config/systemd/*.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now mipc-cam go2rtc
+sudo systemctl enable --now mipc-cam go2rtc mipc-cam-clock.timer
 ```
+
+`mipc-cam-clock.timer` sets the camera's clock from this machine's every hour. A camera kept off the internet
+can't reach a time server, its clock drifts, and the recordings are indexed by it.
 
 ### 5. Serve the page
 
@@ -182,12 +190,17 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
 - **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
   faster than real time, so a minute takes about 15 seconds. If the clip is already in the buffer (below), it's
   ready at once.
-- **Buffer ahead**, the switch under the hour bar, loads a recording from the time you pick to the end of that
-  hour as fast as the camera sends, into the server's memory. Playback starts from the buffer within a few
-  seconds, and the player's own scrubber shows how far it has loaded. Seeking within that part is instant;
-  seeking past it starts a new buffer there. One buffer at a time; it's deleted when you leave Recordings,
-  switch it off, or after an hour unused, and a restart clears it. Recordings stay on the camera's card. It
-  needs Media Source Extensions (every current browser, including iPhone Safari).
+- **Buffer ahead**, the switch under the hour bar, loads the selected hour into the server's memory in chunks of
+  about 24 seconds. Two fetches run at once (the camera's own limit is about 3.8 times real time in total), in
+  order of need: the chunk you're watching, the ones just before and after it, then on to the end of the hour.
+  A new spot starts playing at the camera's segment boundary just before it (up to 8 seconds early), as soon as
+  the first second arrives; that takes about 3 to 6 seconds, mostly the camera starting a replay. Skips into
+  loaded video are instant, and a seek elsewhere in the hour only changes what loads next: nothing loaded is
+  thrown away. Fetching pauses when no page is watching. The buffer is deleted when you leave Recordings, switch
+  it off, choose another hour, or after an hour unused, and a restart clears it. Recordings stay on the camera's
+  card. The switch is saved on the server, so it's the same on every device. It needs Media Source Extensions
+  (every current browser, including iPhone Safari). What the player does is logged to the server's journal
+  (`journalctl -u mipc-cam | grep page`), which helps when playback misbehaves on a phone.
 - Unmute with the player's speaker button and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
   scrubber across the selected hour (recordings).
 - If playback catches up with the present, the page switches to live.

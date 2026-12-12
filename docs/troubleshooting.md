@@ -58,3 +58,25 @@ with `control_storage('format')` from `mipc-camera-client-local`. A Vimtag F130 
 - Now Playing needs the sound on: unmute with the player's own speaker button. That's the operating system's rule,
   not the page's.
 - Picture in picture is in the player's own controls (Safari, Chrome, Edge) or its floating toggle (Firefox).
+
+## Buffer ahead: a skip freezes, or playback goes black
+
+- The page logs what its player does to the server's journal: `journalctl -u mipc-cam | grep page`. Each chunk
+  shows as `get`, `res` (status and wait) and `end` (`whole`, `aborted` or an error), with the player's state, and
+  `stuck` lines appear when playback should run but doesn't.
+- `buffer chunk N … failed` lines mean the camera refused a replay; the server tries twice more. A part it can't
+  play is skipped: the player jumps to the next recording.
+- A chunk that waits long for its first byte usually means the camera is still busy with replays that were just
+  stopped (it seems to keep serving them for a while). Fewer viewers and downloads at once help.
+
+## Embedding the viewer in a dashboard
+
+Set `EMBED_ORIGIN` in `camera.env` to your dashboard's origin (for example `https://dash.home.example`) and restart
+`mipc-cam`. Then:
+
+- The dashboard can show the viewer in an `<iframe src="https://cam.home.example/?embed=1">`, for example as a
+  full-screen overlay. The page then shows a **Close** button; it and Esc post the message `cam-close` to the
+  dashboard, which should check `event.origin` and remove the overlay.
+- A camera tile can pan/tilt and flip the camera: `POST /api/dash/ptz?d=left|right|up|down` or
+  `?flip=get|on|off`, sent from the dashboard's page with the header `X-Dash: 1`. Proxy that path from the
+  dashboard's host to `mipc-cam serve`; the service refuses any other origin.

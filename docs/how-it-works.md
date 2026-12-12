@@ -131,38 +131,62 @@ time, which goes to a fresh slot.
 ### Buffer ahead
 
 The paced path above keeps 8–20 seconds in hand, so every seek goes back to the camera. With the page's **Buffer
-ahead** switch on, playback skips go2rtc and works like a progressive download instead:
+ahead** switch on, playback skips go2rtc and works like a progressive download instead, filled from both sides of
+where you're watching:
 
 ```mermaid
 sequenceDiagram
     participant P as Page
     participant S as mipc-cam serve
-    participant B as mipc-cam buf
+    participant W as 2 workers (mipc-cam buf)
     participant C as Camera
     P->>S: POST /api/rec/buf {t}
-    S->>B: start: runs from t to the end of t's hour
-    S-->>P: {id, h, start_ms}
-    B->>C: ccm_replay + RTMP, one run at a time
-    C-->>B: FLV, ~4-5x real time
-    B->>B: retime into the hour, ffmpeg to fragmented MP4 in /tmp
-    P->>S: GET /api/rec/buf.mp4?id
-    S-->>P: the file so far, then more as it grows
-    P->>P: append to its own MediaSource (1 hour long)
+    S->>S: plan t's hour as ~24 s chunks; split the one holding t at t's segment
+    S-->>P: {id, h, chunks: [[id, start, len, state], ...]}
+    S->>W: chunks in order of need: at t, before/after t, then on to the hour's end
+    W->>C: one ccm_replay + RTMP per chunk, 2 at a time
+    C-->>W: FLV, ~1.9x real time each (~3.8x in total: the camera's limit)
+    W->>W: retime, ffmpeg to fragmented MP4 (1 s fragments) in /tmp
+    P->>S: GET /api/rec/buf.mp4?id&c (the chunk it needs next)
+    S-->>P: chunked HTTP, tailing the file; the closing 0-chunk only when it's whole
+    P->>P: append at the chunk's place in its own 1-hour MediaSource
+    P->>S: POST /api/rec/buf {t} on a seek (reorders), and every 20 s while watching
 ```
 
-- `serve` splits what's recorded from *t* to the end of that hour into **runs**: stretches of one recording file
-  with no gap. That's because the camera plays on across segments but may not across files.
-- `mipc-cam buf` fetches each run at full speed. It shifts each run's FLV timestamps to the run's start minus the
-  first run's start, so a gap in the recording stays a gap in the file. ffmpeg writes fragmented MP4 to
-  `BUF_DIR` (default `/tmp/mipc-cam-buf`). With the unit's `PrivateTmp` and a tmpfs `/tmp`, that's RAM.
-- `GET /api/rec/buf.mp4` serves the file and keeps reading as it grows, until the export ends.
-- The page reads that stream with `fetch` and appends it to its own `MediaSource` (`ManagedMediaSource` on iPhone).
-  The duration is one hour, and `timestampOffset` places the data within the hour. The browser's own controls
-  then show the hour and how much has loaded, like a video on a slow connection. A seek inside what has loaded
-  plays at once; a seek past it starts a new buffer there, and what's already loaded stays. At a recording gap,
-  the page jumps to the next loaded range.
-- One buffer at a time. A new one replaces it, and it's dropped when the page leaves, the switch goes off, or
-  after an hour unused. **Save clip** cuts from it with `ffmpeg -c copy` when the clip is inside it.
+What the camera allows shapes all of it, and it was measured on an F130:
+
+- A replay can only start at a **segment** (the camera's 8-second files), and its keyframes are 8 seconds apart.
+- One replay runs at about **2.8×** real time; two at once reach about **3.8×** in total; four, no more.
+- Each replay takes **3–5 seconds** to send its first byte.
+- A replay that was stopped seems to keep the camera busy for a while, so stopping fetches is kept to a minimum.
+
+How the server and page use that:
+
+- **Chunks.** `serve` splits the selected hour into chunks of whole segments (one recording file, no gap, up to
+  30 s, so ~24 s). When a seek lands inside a queued chunk, it splits that chunk at the seek's segment, so a new
+  spot waits for at most one segment before it, not the whole chunk.
+- **Order of need.** Two workers each run `mipc-cam buf` for one chunk: the chunk at the time asked for first,
+  then the one after it if playback will reach it within 15 s, else the one before it (a 15 s skip back lands
+  there), then onward to the end of the hour. Earlier chunks are fetched only if asked for. A seek in the same
+  hour reorders what's left; if no worker is free for the chunk needed now, the one fetch farthest away is
+  stopped. Nothing fetched is thrown away until another hour is chosen.
+- **Retiming and fragments.** `mipc-cam buf` shifts the FLV timestamps so the chunk starts at 0 and gaps stay gaps;
+  ffmpeg writes fragmented MP4 with 1-second fragments (keyframe-only fragments would hold back the first 8 s).
+  The page puts each chunk in place with `timestampOffset`, so chunks can arrive in any order.
+- **Whole or not.** `GET /api/rec/buf.mp4` streams a chunk with chunked transfer encoding while it's being
+  fetched. The final zero-length chunk is sent only when the camera's part is complete; a fetch stopped in favour
+  of another ends without it, so the browser reports a network error and the page knows to fetch it again later.
+  (A chunk's video can end half a second short of its listed length, so "is it all there" can't be read off the
+  player's buffered ranges.)
+- **Starting fast.** A new spot (an hour, an event, a tap on the timeline) starts playing at its segment's start,
+  up to 8 s early, as soon as the first second arrives. Skips and the scrubber go to the exact time.
+- **Holes.** A part the camera won't play (it's retried twice) or a recording gap is a hole; a seek into one never
+  finishes on its own, so the page jumps to the next recording.
+- **Only while watched, only in RAM.** Fetching pauses when no page has asked for 45 s. Chunks live in `BUF_DIR`
+  (with the unit's `PrivateTmp` and a tmpfs `/tmp`, RAM); when space runs low, finished chunks far from the
+  playhead are let go. **Save clip** joins finished chunks with ffmpeg's concat demuxer when they hold the clip.
+- **Telemetry.** The page logs each chunk it reads, errors, jumps and stalls to `POST /api/rec/log`, which writes
+  them to the journal, so a problem seen on a phone can be read afterwards.
 
 ### Two player quirks the page works around
 

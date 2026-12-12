@@ -1,0 +1,14 @@
+# /etc/systemd/system/mipc-cam-clock.service: set the camera's clock from this machine's (see mipc-cam-clock.timer)
+[Unit]
+Description=mipc-cam: set the camera's clock
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mipccam
+Group=mipccam
+ExecStart=/usr/local/bin/mipc-cam clock
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

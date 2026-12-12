@@ -9,9 +9,10 @@ https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
                                        token that `serve` wrote to $SLOT_DIR/SLOT, paced to real time
   mipc-cam mp4 TOKEN SECONDS           write SECONDS of SD-card recording from TOKEN to stdout as fragmented MP4
   mipc-cam buf FILE TOKEN:START:LEN... fragmented MP4 of recording runs to FILE as fast as the camera sends, each
-                                       run placed at START minus the first START (gaps stay gaps); used by `serve`
-                                       for buffer-ahead playback
+                                       run placed at START minus the first START (gaps stay gaps); `serve` runs one
+                                       per chunk for buffer-ahead playback
   mipc-cam days | day YYYY-MM-DD       list recording days / one day's recorded spans (debugging)
+  mipc-cam clock                       set the camera's clock from this machine's (run hourly: no NTP offline)
   mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN;
                                        with the optional mipc-detect running it also serves its activity markers
 
@@ -58,6 +59,8 @@ def _load_cfg():
         'detect_dir': get('DETECT_DIR', '/var/lib/mipc-detect'),
         'detect_status': get('DETECT_STATUS', '/run/mipc-detect/status.json'),
         'buf_dir': get('BUF_DIR', '/tmp/mipc-cam-buf'),
+        'prefs_file': get('PREFS_FILE', '/var/lib/mipc-cam/prefs.json'),
+        'embed_origin': get('EMBED_ORIGIN', ''),
     }
 
 
@@ -428,8 +431,10 @@ class _Retimer:
 
 def buf_file(path, pieces):
     origin = pieces[0][1]
+    # 1 s fragments: the camera's keyframes are 8 s apart, so keyframe-only fragments held back the first 8 s
     ff = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'flv', '-i', 'pipe:0',
-                           '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', path],
+                           '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                           '-frag_duration', '1000000', '-f', 'mp4', path],
                           stdin=subprocess.PIPE, preexec_fn=_die_with_parent)
     out = _Retimer(ff.stdin)
     try:
@@ -517,6 +522,33 @@ SETTERS = {
     'mic':              (_lvl, lambda c, v: c.set_microphone_level(v)),
     'recording':        (_bool, lambda c, v: c.set_recording_mode('continuous' if v else 'off')),   # to the SD card
 }
+
+
+def flip(want):
+    """The camera's own 180-degree flip (its firmware also reverses pan/tilt): set it if want is not None; return it."""
+    def f(c):
+        if want is not None and c.get_misc().get('flip') != int(want):
+            c.set_flip(want)
+        return bool(c.get_misc().get('flip'))
+    return with_cam(f)
+
+
+def page_config():
+    """What the viewer page needs to know about this install (it has no build step to bake these in)."""
+    return {'stream_prefix': CFG['stream_prefix'],
+            'go2rtc_path': urlsplit(CFG['go2rtc_api']).path.rsplit('/api', 1)[0],
+            'embed_origin': CFG['embed_origin'] or None}
+
+
+def set_clock():
+    """Push this machine's local wall-clock time to the camera. A camera kept off the internet can't reach NTP, and
+    this firmware's on-screen clock and recording index ignore the time zone, so local time goes in as zone +00:00
+    (the same 'local time written as UTC' the recordings use). Run it hourly (cron or a systemd timer)."""
+    t = time.localtime()
+    with_cam(lambda c: c.set_date({'date': {'year': t.tm_year, 'mon': t.tm_mon, 'day': t.tm_mday},
+                                   'time': {'hour': t.tm_hour, 'min': t.tm_min, 'sec': t.tm_sec}},
+                                  timezone='UTC+00:00'))
+    print('camera clock set to', time.strftime('%Y-%m-%d %H:%M:%S %Z', t))
 
 
 def state():
@@ -623,98 +655,276 @@ def rec_play(t):
     return {'src': f"{CFG['stream_prefix']}_rec{k}", 'start_ms': s[0]}
 
 
+# ---- viewer settings, the same on every device (a browser's own storage isn't shared) ----
+PREFS_FILE = CFG['prefs_file']
+PREFS = {'buffer': bool}
+_prefs_lock = threading.Lock()
+
+
+def prefs_get():
+    try:
+        with open(PREFS_FILE) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    return {k: d[k] for k in PREFS if isinstance(d.get(k), PREFS[k])}
+
+
+def prefs_set(b):
+    if not isinstance(b, dict) or not b or any(k not in PREFS or not isinstance(v, PREFS[k]) for k, v in b.items()):
+        raise ValueError('bad prefs')
+    with _prefs_lock:
+        os.makedirs(os.path.dirname(PREFS_FILE), exist_ok=True)
+        d = prefs_get() | b
+        with open(PREFS_FILE + '.tmp', 'w') as f:
+            json.dump(d, f)
+        os.replace(PREFS_FILE + '.tmp', PREFS_FILE)
+    return d
+
+
+# ---- what the viewer page saw (buffer-ahead telemetry, into the journal) ----
+_log_budget = {'t': 0.0, 'n': 0}
+
+
+def page_log(who, b):
+    lines = b.get('lines') if isinstance(b, dict) else None
+    if not isinstance(lines, list):
+        raise ValueError('bad log')
+    now = time.time()
+    if now - _log_budget['t'] > 60:
+        _log_budget.update(t=now, n=0)
+    for x in lines[:40]:
+        if _log_budget['n'] >= 300:                      # at most 300 lines a minute from all pages
+            return
+        _log_budget['n'] += 1
+        print(f'page {who[:40]}: {str(x)[:400]!r}', file=sys.stderr, flush=True)
+
+
 # ---- buffer-ahead playback ----
 BUF_DIR = CFG['buf_dir']            # with PrivateTmp and a tmpfs /tmp: RAM only, gone on restart
 BUF_IDLE = 3600                     # drop the buffer after this long unused
+BUF_WATCH = 45                      # fetch only while a page has asked within this long (it checks in every 20 s):
+                                    # a closed or backgrounded page stops tying up the camera
 BUF_BPS = 200_000                   # bytes per second of recording to allow for (measured ~150 kB/s at 1080p)
+BUF_MARGIN = 96e6                   # leave this much of /tmp free; past it, chunks far from the playhead are let go
+BUF_CHUNK_MS = 30_000               # chunk size: whole camera segments (~8 s each), one recording file, no gap
+BUF_WORKERS = 2                     # camera replays at once. Measured 2026-12-12: 1 -> 2.8x real time,
+                                    # 2 -> 3.8x in total, 4 -> 3.8x (the camera's own limit; each just gets slower).
+                                    # 3 was tried: after stops, new replays then sometimes took 40 s+ to start
 
 
 class PlayBuffer:
+    """The selected hour, in chunks of up to 30 s, each its own fragmented MP4 in RAM. BUF_WORKERS threads fetch
+    them in order of need: the chunk at the time asked for, the one before it and the next one (the one before
+    first when a 15 s skip back would land in it), then on to the end of the hour; never earlier ones unless asked for. A new time in the same
+    hour only reorders what's left (if no worker is free for the chunk needed now, the farthest fetch is stopped);
+    nothing fetched is thrown away until another hour is chosen. Fetching pauses when no page has asked for
+    BUF_WATCH seconds."""
     def __init__(self):
-        self.lock = threading.Lock()
-        self.gen, self.proc, self.used = 0, None, 0.0
-        self.st = None                                   # {id, h, start_ms, end_ms, top_ms, done, ok}
+        self.lock = threading.Condition()
+        self.gen, self.h, self.t, self.used, self.ids = 0, None, 0, 0.0, 0
+        self.chunks = []                                 # in time order: [{i (id), token, start, len, segs, state, proc}]
         os.makedirs(BUF_DIR, exist_ok=True)
         for f in os.listdir(BUF_DIR):
             os.unlink(f'{BUF_DIR}/{f}')
         threading.Thread(target=self.janitor, daemon=True).start()
+        for _ in range(BUF_WORKERS):
+            threading.Thread(target=self.worker, daemon=True).start()
+
+    def _path(self, i):
+        return f'{BUF_DIR}/{self.gen}-{i}.mp4'
+
+    def _stop(self, c):                                  # with the lock held: back to the queue, partial file gone
+        if c['proc'] and c['proc'].poll() is None:
+            c['proc'].terminate()
+        c['proc'], c['state'] = None, 'todo'
+        try:
+            os.unlink(self._path(c['i']))
+        except OSError:
+            pass
 
     def _drop(self):                                     # with the lock held
+        for c in self.chunks:
+            if c['proc'] and c['proc'].poll() is None:
+                c['proc'].terminate()
         self.gen += 1
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
-        self.proc, self.st = None, None
+        self.h, self.chunks = None, []
         for f in os.listdir(BUF_DIR):
             try:
                 os.unlink(f'{BUF_DIR}/{f}')
             except OSError:
                 pass
+        self.lock.notify_all()
+
+    def _plan(self, h, after=None):
+        """Chunks for hour h (only those starting at or after `after`, when topping up today's hour)."""
+        segs = [x for x in rec_day(h // 86400_000 * 86400) if x[1] > h and x[0] < h + 3600_000]
+        out = []
+        for start, end, token in segs:
+            end = min(end, h + 3600_000)
+            if after is not None and start < after or end - start < 300:
+                continue
+            cid = token.split('_')[1]
+            c = out[-1] if out else None
+            if c and c['cid'] == cid and start - (c['start'] + c['len']) <= 2000 and end - c['start'] <= BUF_CHUNK_MS:
+                c['len'] = end - c['start']
+                c['segs'].append((start, token))
+            else:
+                out.append({'token': token, 'cid': cid, 'start': start, 'len': end - start, 'segs': [(start, token)],
+                            'state': 'todo', 'proc': None})
+        for c in out:
+            self.ids += 1
+            c['i'] = self.ids
+        return out
+
+    def _split(self, t):
+        """The camera starts a replay only at a segment (~8 s): split the queued chunk holding t at t's segment, so
+        a seek waits for at most one segment before t, not the whole chunk."""
+        for n, c in enumerate(self.chunks):
+            if c['start'] <= t < c['start'] + c['len'] and c['state'] == 'todo':
+                at = [x for x in c['segs'] if x[0] <= t][-1]
+                k = c['segs'].index(at)
+                if k:
+                    self.ids += 1
+                    tail = dict(c, i=self.ids, token=at[1], start=at[0], len=c['start'] + c['len'] - at[0],
+                                segs=c['segs'][k:])
+                    c['len'], c['segs'] = at[0] - c['start'], c['segs'][:k]
+                    self.chunks.insert(n + 1, tail)
+                return
+
+    def _order(self):
+        """Chunk indexes in order of need, from self.t."""
+        cs = self.chunks
+        k = next((i for i, c in enumerate(cs) if c['start'] + c['len'] > self.t), None)
+        if k is None:
+            return []
+        # next: the chunk after when playback will reach it within 15 s, else the one before (a 15 s skip back)
+        near = [k + 1, k - 1] if cs[k]['start'] + cs[k]['len'] - self.t < 15_000 else [k - 1, k + 1]
+        return [i for i in [k] + near + list(range(k + 2, len(cs))) if 0 <= i < len(cs)]
+
+    def _view(self):
+        return {'id': self.gen, 'h': self.h, 'chunks': [[c['i'], c['start'], c['len'], c['state']] for c in self.chunks]}
+
+    @staticmethod
+    def _free():
+        fs = os.statvfs(BUF_DIR)
+        return fs.f_bavail * fs.f_frsize
+
+    def _room(self, c):
+        """With the lock held: make room in /tmp for chunk c by letting go of finished chunks far from the playhead
+        (fetched again if wanted later). False if there's nothing to let go."""
+        need = BUF_MARGIN + c['len'] / 1000 * BUF_BPS
+        keep = {self.chunks[n]['i'] for n in self._order()[:6]}
+        while self._free() < need:
+            far = [x for x in self.chunks if x['state'] == 'done' and x['i'] not in keep]
+            if not far:
+                return False
+            self._stop(max(far, key=lambda x: abs(x['start'] - self.t)))
+        return True
+
+    def _find(self, i):
+        return next((c for c in self.chunks if c['i'] == i), None)
 
     def start(self, t):
         if t is None:
             with self.lock:
                 self._drop()
             return {'id': None}
-        s0 = seg_at(t)                                   # refreshes today's list when t is past its end
-        h = int(t) // 3600_000 * 3600_000
-        day = h // 86400_000 * 86400
-        segs = [x for x in rec_day(day) if x[1] > t and x[0] < h + 3600_000] or [s0]
-        # runs the camera plays in one go: same recording file (cid), no gap; cut at the end of the hour
-        runs = []
-        for start, end, token in segs:
-            cid = token.split('_')[1]
-            if runs and runs[-1][3] == cid and start - runs[-1][2] <= 2000:
-                runs[-1][2] = end
-            else:
-                runs.append([token, start, end, cid])
-        end_ms = max(runs[0][1] + 1000, min(h + 3600_000, runs[-1][2]))
-        pieces = [(tk, st, min(e, end_ms) - st) for tk, st, e, _ in runs if min(e, end_ms) - st > 500]
+        t = max(int(t), seg_at(t)[0])                    # in a gap: the next recording (404 if none); refreshes today's list
+        h = t // 3600_000 * 3600_000
         with self.lock:
-            self._drop()
-            fs = os.statvfs(BUF_DIR)
-            if fs.f_bavail * fs.f_frsize < (end_ms - pieces[0][1]) / 1000 * BUF_BPS + 64e6:
-                raise MemoryError('not enough free memory on the Pi')
-            self.used = time.time()
-            gen = self.gen
-            self.st = {'id': gen, 'h': h, 'start_ms': pieces[0][1], 'end_ms': end_ms, 'top_ms': 0, 'done': False}
-            path = f'{BUF_DIR}/{gen}.mp4'
-            self.proc = subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), 'buf', path,
-                                          *[f'{tk}:{st}:{n}' for tk, st, n in pieces]], stderr=subprocess.PIPE, text=True)
-            threading.Thread(target=self.watch, args=(gen, self.proc), daemon=True).start()
-            return dict(self.st)
+            if h != self.h:
+                self._drop()
+                chunks = self._plan(h)
+                if not chunks:
+                    raise LookupError('no recording at or after that time')
+                if self._free() < BUF_MARGIN + BUF_CHUNK_MS / 1000 * BUF_BPS:
+                    raise MemoryError('not enough free memory on the server')
+                self.h, self.chunks = h, chunks
+            elif self.chunks:                            # today's hour: add what the camera recorded since
+                last = self.chunks[-1]
+                self.chunks += self._plan(h, after=last['start'] + last['len'] + 1)
+            self._split(t)
+            self.t, self.used = t, time.time()
+            # the chunk needed now, if no worker is free for it: stop the one fetch farthest from here. Only one:
+            # the camera seems to keep serving a stopped replay for a while, so each stop costs a session
+            order = self._order()
+            busy = [c for c in self.chunks if c['state'] == 'fetching']
+            if order and self.chunks[order[0]]['state'] == 'todo' and len(busy) >= BUF_WORKERS:
+                self._stop(max(busy, key=lambda c: abs(c['start'] - t)))
+            self.lock.notify_all()
+            return self._view()
 
-    def watch(self, gen, p):
-        for line in p.stderr:
-            if line.startswith('P '):
-                with self.lock:
-                    if gen == self.gen:
-                        self.st['top_ms'] = int(line[2:])
-        p.wait()
-        with self.lock:
-            if gen == self.gen:
-                self.st['done'] = True
+    def worker(self):
+        while True:
+            with self.lock:
+                c = None
+                while c is None:
+                    if time.time() - self.used < BUF_WATCH:
+                        c = next((self.chunks[i] for i in self._order() if self.chunks[i]['state'] == 'todo'), None)
+                        if c and not self._room(c):
+                            c = None                     # /tmp is full of chunks we still need: wait
+                    if c is None:
+                        self.lock.wait(5)
+                gen, path = self.gen, self._path(c['i'])
+                c['state'] = 'fetching'
+                p = c['proc'] = subprocess.Popen(
+                    [sys.executable, os.path.abspath(sys.argv[0]), 'buf', path, f"{c['token']}:{c['start']}:{c['len']}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            _, err = p.communicate()
+            with self.lock:
+                if gen == self.gen and c['proc'] is p:   # not dropped, not stopped in favour of another chunk
+                    c['proc'] = None
+                    why = [x for x in err.splitlines() if not x.startswith('P ')]
+                    if p.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 4096:
+                        c['state'] = 'done'
+                        if why:
+                            print(f"buffer chunk {c['i']} {c['token']}: {'; '.join(why)[-300:]}", file=sys.stderr, flush=True)
+                    else:                                # the camera sometimes refuses one: try twice more
+                        c['tries'] = c.get('tries', 0) + 1
+                        c['state'] = 'todo' if c['tries'] < 3 else 'failed'
+                        print(f"buffer chunk {c['i']} {c['token']} failed (rc {p.returncode}, try {c['tries']}): "
+                              f"{'; '.join(why)[-300:] or 'no output'}", file=sys.stderr, flush=True)
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                    self.lock.notify_all()
 
-    def reader(self, gen):
-        """(path, still_growing) for buffer gen, or (None, None)."""
+    def reader(self, gen, i):
+        """(path, state) of chunk id i of buffer gen; state None when that buffer is gone, 'gone' when the chunk was
+        split since (the page asks again with the new list)."""
         with self.lock:
-            if not self.st or self.st['id'] != gen:
+            if gen != self.gen:
                 return None, None
+            c = self._find(i)
+            if not c:
+                return None, 'gone'
             self.used = time.time()
-            return f'{BUF_DIR}/{gen}.mp4', not self.st['done']
+            return self._path(i), c['state']
 
     def covering(self, t, dur):
+        """Finished chunks, back to back, that hold [t, t + dur s]: ([paths], start_ms of the first) or (None, None)."""
+        end = t + dur * 1000
         with self.lock:
-            st = self.st
-            if st and st['start_ms'] <= t and t + dur * 1000 <= st['start_ms'] + st['top_ms'] - 2000:
-                self.used = time.time()
-                return f'{BUF_DIR}/{st["id"]}.mp4', st['start_ms']
+            run = []
+            for c in self.chunks:
+                if c['start'] + c['len'] <= t:
+                    continue
+                if c['state'] != 'done' or (run and c['start'] - (run[-1]['start'] + run[-1]['len']) > 2000) or \
+                        (not run and c['start'] > t + 1000):
+                    return None, None
+                run.append(c)
+                if c['start'] + c['len'] >= end - 500:
+                    self.used = time.time()
+                    return [self._path(x['i']) for x in run], run[0]['start']
             return None, None
 
     def janitor(self):
         while True:
             time.sleep(60)
             with self.lock:
-                if self.st and time.time() - self.used > BUF_IDLE:
+                if self.chunks and time.time() - self.used > BUF_IDLE:
                     self._drop()
 
 
@@ -731,19 +941,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def allowed(self, method):
-        if self.headers.get('X-Cam') != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin':
+    def allowed(self, method, header='X-Cam', origin=None):
+        if self.headers.get(header) != '1' or self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin':
             return False
-        o = self.headers.get('Origin')
-        return (CFG['origin'] and o == CFG['origin']) or (method == 'GET' and o is None)
+        o, want = self.headers.get('Origin'), origin or CFG['origin']
+        return (want and o == want) or (method == 'GET' and o is None)
 
-    def body(self):
+    def body(self, limit=4096):
         n = int(self.headers.get('Content-Length') or 0)
-        if n > 4096:
+        if n > limit:
             raise ValueError('too large')
         return json.loads(self.rfile.read(n) or b'{}')
 
     def fail(self, e):
+        print(f'{self.command} {self.path}: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
         if isinstance(e, MemoryError):
             return self.reply(507, {'ok': False, 'err': str(e)})
         if isinstance(e, LookupError) and not isinstance(e, KeyError):
@@ -754,9 +965,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlsplit(self.path)
         q = parse_qs(u.query)
+        if u.path == '/api/dash/ptz':
+            return self.dash_ptz(q)
         if not self.allowed('POST'):
             return self.reply(403, {'ok': False})
         try:
+            if u.path == '/api/prefs':
+                return self.reply(200, {'ok': True, 'prefs': prefs_set(self.body())})
+            if u.path == '/api/rec/log':
+                page_log(self.headers.get('X-Forwarded-For') or self.headers.get('X-Real-IP') or '?', self.body(32768))
+                return self.reply(200, {'ok': True})
             if u.path == '/api/ptz':
                 d = q.get('d', [''])[0]
                 if d not in MOVES:
@@ -789,13 +1007,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.thumb(q)
         if u.path == '/api/rec/buf.mp4':
             return self.buf_file(q)
-        if u.path not in ('/api/state', '/api/rec/days', '/api/rec/day', '/api/rec/events'):
+        if u.path not in ('/api/state', '/api/config', '/api/prefs', '/api/rec/days', '/api/rec/day', '/api/rec/events'):
             return self.reply(404, {'ok': False})
         if not self.allowed('GET'):
             return self.reply(403, {'ok': False})
         try:
             if u.path == '/api/state':
                 return self.reply(200, {'ok': True} | state())
+            if u.path == '/api/config':
+                return self.reply(200, {'ok': True} | page_config())
+            if u.path == '/api/prefs':
+                return self.reply(200, {'ok': True, 'prefs': prefs_get()})
             if u.path == '/api/rec/days':
                 return self.reply(200, {'ok': True, 'days': with_cam(list_days), 'now_ms': local_now_ms()})
             day = int(q.get('d', [''])[0])
@@ -807,6 +1029,21 @@ class Handler(BaseHTTPRequestHandler):
             segs = rec_day(day)
             return self.reply(200, {'ok': True, 'day': day, 'spans': spans(segs), 'segments': len(segs),
                                     'now_ms': local_now_ms()})
+        except Exception as e:
+            return self.fail(e)
+
+    def dash_ptz(self, q):
+        # pan/tilt and flip from a dashboard page on EMBED_ORIGIN (e.g. a tile with arrows), header X-Dash
+        d, f = q.get('d', [''])[0], q.get('flip', [''])[0]
+        if not CFG['embed_origin'] or (d not in MOVES and f not in ('get', 'on', 'off')):
+            return self.reply(404, {'ok': False})
+        if not self.allowed('POST', 'X-Dash', CFG['embed_origin']):
+            return self.reply(403, {'ok': False})
+        try:
+            if f:
+                return self.reply(200, {'ok': True, 'flip': flip({'get': None, 'on': True, 'off': False}[f])})
+            with_cam(lambda c: c.control_ptz(*MOVES[d], speed_x=SPEED, speed_y=SPEED))
+            return self.reply(200, {'ok': True})
         except Exception as e:
             return self.fail(e)
 
@@ -833,38 +1070,51 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site') or self.headers.get('Origin') not in (None, CFG['origin']):
             return self.reply(403, {'ok': False})
         try:
-            gen = int(q['id'][0])
-            path, _ = play_buffer.reader(gen)
-            for _ in range(100):                         # the first bytes come once the camera answers (~1-3 s)
-                if not path or os.path.exists(path):
+            gen, i = int(q['id'][0]), int(q['c'][0])
+        except (KeyError, ValueError):
+            return self.reply(400, {'ok': False})
+        f = None
+        for _ in range(400):                             # queued: wait for a worker to start it (up to 40 s, < HAProxy's 50)
+            path, st = play_buffer.reader(gen, i)
+            if st is None:
+                return self.reply(404, {'ok': False, 'err': 'no such buffer'})
+            if st == 'gone':
+                return self.reply(409, {'ok': False, 'err': 'split: ask again'})
+            if st == 'failed':
+                return self.reply(410, {'ok': False, 'err': 'the camera could not play that part'})
+            if st != 'todo':
+                try:
+                    f = open(path, 'rb')
                     break
-                time.sleep(0.1)
-                path, _ = play_buffer.reader(gen)
-            f = open(path, 'rb') if path else None
-        except (KeyError, ValueError, OSError):
-            f = None
+                except OSError:
+                    pass                                 # started, first bytes not written yet (~1-3 s)
+            time.sleep(0.1)
         if not f:
-            return self.reply(404, {'ok': False, 'err': 'no such buffer'})
+            return self.reply(503, {'ok': False, 'err': 'not started yet'})
+        # chunked, so the end says whether it's whole: the closing 0-length chunk only when the camera's part is all
+        # there; a fetch stopped in favour of another ends without it, which the page sees as a network error
+        self.protocol_version = 'HTTP/1.1'
         self.send_response(200)
         self.send_header('Content-Type', 'video/mp4')
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Transfer-Encoding', 'chunked')
         self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
+        out = lambda b: self.wfile.write(b'%x\r\n%s\r\n' % (len(b), b))
         with f:
             try:
-                while True:                              # tail the file until the export has finished
+                while True:                              # tail the chunk until its fetch has finished
                     chunk = f.read(262144)
                     if chunk:
-                        self.wfile.write(chunk)
+                        out(chunk)
                         continue
-                    _, growing = play_buffer.reader(gen)
-                    if growing is None:
-                        return                           # replaced or dropped
-                    if not growing:
-                        if not (chunk := f.read()):
-                            return
-                        self.wfile.write(chunk)
+                    _, st = play_buffer.reader(gen, i)
+                    if st != 'fetching':                 # done (read what's left), or stopped/dropped (page retries)
+                        if st == 'done':
+                            while chunk := f.read(262144):
+                                out(chunk)
+                            self.wfile.write(b'0\r\n\r\n')
                         return
                     time.sleep(0.2)
             except (BrokenPipeError, ConnectionResetError):
@@ -879,9 +1129,9 @@ class Handler(BaseHTTPRequestHandler):
             t, dur = int(q['t'][0]), int(q['dur'][0])
             if not 1 <= dur <= 1800:
                 raise ValueError('1-1800 seconds')
-            path, start = play_buffer.covering(t, dur)
-            if path:
-                return self.download_cached(path, (t - start) / 1000, dur, t)
+            paths, start = play_buffer.covering(t, dur)
+            if paths:
+                return self.download_cached(paths, max(0, t - start) / 1000, dur, t)
             s = seg_at(t)
         except Exception as e:
             return self.fail(e)
@@ -910,9 +1160,14 @@ class Handler(BaseHTTPRequestHandler):
             _downloads.release()
             self.close_connection = True
 
-    def download_cached(self, path, at, dur, t):
-        # cut from the RAM buffer: no camera involved, about as fast as the network (starts on the keyframe before t)
-        p = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-ss', f'{at:.3f}', '-i', path,
+    def download_cached(self, paths, at, dur, t):
+        # cut from the RAM buffer's chunks, joined: no camera involved, about as fast as the network (starts on the
+        # keyframe before t)
+        lst = f'{BUF_DIR}/dl-{threading.get_ident()}.txt'
+        with open(lst, 'w') as f:
+            f.writelines(f"file '{x}'\n" for x in paths)
+        p = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-ss', f'{at:.3f}',
+                              '-f', 'concat', '-safe', '0', '-i', lst,
                               '-t', str(dur), '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
                               '-f', 'mp4', 'pipe:1'], stdout=subprocess.PIPE)
         try:
@@ -931,6 +1186,10 @@ class Handler(BaseHTTPRequestHandler):
             if p.poll() is None:
                 p.terminate()
             p.wait()
+            try:
+                os.unlink(lst)
+            except OSError:
+                pass
             self.close_connection = True
 
     def log_message(self, *a):
@@ -993,6 +1252,8 @@ def main():
         for s, e in spans(segs):
             print(f'{f(s)} - {f(e)}')
         print(f'{len(segs)} segments')
+    elif cmd == 'clock':
+        set_clock()
     elif cmd == 'serve':
         serve()
     else:

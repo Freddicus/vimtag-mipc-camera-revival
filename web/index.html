@@ -235,6 +235,7 @@
         <input type="radio" name="view" id="view-live" value="live" checked><label for="view-live">Live</label>
         <input type="radio" name="view" id="view-rec" value="rec"><label for="view-rec">Recordings</label>
       </div>
+      <button id="close" hidden aria-label="Close camera">Close</button>
     </header>
     <div class="vwrap">
     <div class="stage" id="stage">
@@ -352,8 +353,13 @@
 <div class="toast" id="toast" role="status"></div>
 
 <script type="module">
-import '/cam/video-stream.js';
+// This install's go2rtc path, stream names and (optional) dashboard, from `mipc-cam serve` (camera.env): the page has
+// no build step to bake them in.
+const CFG = await fetch('/api/config', { headers: { 'X-Cam': '1' }, cache: 'no-store' }).then(r => r.json()).catch(() => ({}));
+const G2 = CFG.go2rtc_path ?? '/cam', PFX = CFG.stream_prefix || 'camera';
+await import(G2 + '/video-stream.js');
 const $ = id => document.getElementById(id);
+$('q-hd').value = PFX; $('q-sd').value = PFX + '_sub';
 if (new URLSearchParams(location.search).has('debug')) {
   document.documentElement.dataset.debug = '1';   // ?debug: show script errors on the page
   const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
@@ -361,6 +367,15 @@ if (new URLSearchParams(location.search).has('debug')) {
   addEventListener('unhandledrejection', e => show('rejection: ' + (e.reason?.stack || e.reason)));
 }
 
+// Embedded by a dashboard on EMBED_ORIGIN (?embed=1, e.g. as a full-screen overlay): show Close; it (and Esc) post
+// 'cam-close' to that dashboard, which removes the overlay.
+if (new URLSearchParams(location.search).has('embed') && window.parent !== window && CFG.embed_origin) {
+  const DASH = CFG.embed_origin;
+  const close = () => { if (document.fullscreenElement) return; window.parent.postMessage('cam-close', DASH); };
+  $('close').hidden = false;
+  $('close').addEventListener('click', close);
+  addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+}
 const v = $('v');
 // Recordings can also play buffered ahead (the switch under the hour bar): the server pulls from the camera as fast as
 // it sends into its RAM, and this page feeds that into a plain <video> of its own. fileMode = that player is showing.
@@ -369,7 +384,7 @@ let fileMode = false;
 const vid = () => fileMode ? cv : v.querySelector('video');
 
 // ---------- video: WebRTC first, MSE in parallel as the fallback (go2rtc's player keeps whichever wins) ----------
-let src = localStorage.getItem('camSrc') || 'camera';
+let src = localStorage.getItem('camSrc') || PFX;
 let cur = src;                                         // stream actually shown (live, or a playback slot)
 v.mode = 'webrtc,mse';
 v.background = false;
@@ -379,7 +394,7 @@ function setStream(name) {
   cur = name; lastSwitch = Date.now();
   clearTimeout(v.reconnectTID); v.reconnectTID = 0;
   v.ondisconnect();
-  if (name) v.src = new URL('/cam/api/ws?src=' + name, location.href);
+  if (name) v.src = new URL(G2 + '/api/ws?src=' + name, location.href);
   else v.wsURL = '';
 }
 const play = () => setStream(src);
@@ -392,12 +407,12 @@ play();
 $('snap').addEventListener('click', async () => {
   try {
     let blob;
-    if (fileMode) {                                   // the buffered player plays locally: grab the frame on screen
+    if (fileMode) {                                   // the RAM copy plays locally: grab the frame on screen
       const c = Object.assign(document.createElement('canvas'), { width: cv.videoWidth, height: cv.videoHeight });
       c.getContext('2d').drawImage(cv, 0, 0);
       blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92)); if (!blob) throw 0;
     } else {
-      const r = await fetch('/cam/api/frame.jpeg?src=' + (rec.on && cur ? cur : 'camera'), { cache: 'no-store' }); if (!r.ok) throw 0;
+      const r = await fetch(G2 + '/api/frame.jpeg?src=' + (rec.on && cur ? cur : PFX), { cache: 'no-store' }); if (!r.ok) throw 0;
       blob = await r.blob();
     }
     const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob),
@@ -506,13 +521,13 @@ function curPos() {
   return rec.last = rec.start + Math.max(0, el.currentTime - rec.t0) * 1000;
 }
 
-async function recPlay(t) {
+async function recPlay(t, early) {                      // early: a new spot, may start at its segment's start
   if (rec.busy) return; rec.busy = true;
   t = Math.round(t);
   rec.paused = false; rec.pos = t; rec.start = null; rec.t0 = null; rec.last = null;
   ppIcon(false);
-  if (buf.on && MSC) {
-    try { await bufPlay(t); }
+  if (buf.on && MSC && !buf.broken) {
+    try { await bufPlay(t, early); }
     catch (e) {
       if (e.message === '404' || /no recording/.test(e.message)) toast('Nothing recorded after that time', true);
       else { toast(e.message === '507' ? 'Not enough memory on the server to buffer' : 'Buffering failed', true); $('cache-st').textContent = 'Off for now: playing straight from the camera'; }
@@ -552,7 +567,7 @@ const skip = s => { const p = curPos(); if (p != null) recPlay(p + s * 1000); };
 document.querySelectorAll('.menu button').forEach(b => b.addEventListener('click', () => {
   $('dl').open = false;
   const p = curPos(); if (p == null) return;
-  // a plain link so the browser streams the file to disk; the Pi pulls it off the camera ~4x faster than real time
+  // a plain link so the browser streams the file to disk; the server pulls it off the camera ~4x faster than real time
   const a = Object.assign(document.createElement('a'), { href: `/api/rec/download?t=${Math.round(p)}&dur=${b.dataset.min * 60}`, download: '' });
   document.body.append(a); a.click(); a.remove();
   toast(`Saving ${b.dataset.min} min from ${fmtHM.format(p)}…`);
@@ -571,7 +586,7 @@ async function loadDay(d, pickHour) {
   rec.day = d; rec.spans = r.spans; rec.nowMs = r.now_ms;
   rec.events = ev ? ev.events.map(([id, label, s, e, score]) => ({ id, label, s, e, score, cat: CAT[label] || 'motion' })) : [];
   rec.detector = ev ? ev.detector : null;
-  $('ev').hidden = !ev;                                          // no detector installed: no Activity section
+  $('ev').hidden = !ev;                                          // detector API not answering: no Activity section
   drawEvents();
   $('days').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.day === d)));
   if (pickHour || rec.hour == null || Math.floor(rec.hour / DAY) * 86400 !== d) {
@@ -646,7 +661,7 @@ function selectHour(h, play) {
   const p = curPos();
   if (p != null && p >= h && p < h + H && !rec.paused) return;
   const first = rec.spans.find(([s, e]) => e > h && s < h + H);
-  if (first) recPlay(Math.max(first[0], h)); else toast('Nothing recorded in that hour');
+  if (first) recPlay(Math.max(first[0], h), true); else toast('Nothing recorded in that hour');
 }
 function navButtons() {
   if (rec.day == null || rec.hour == null) return;
@@ -692,7 +707,7 @@ for (const [id, isDay] of [['tl-hour', false]]) {
   bar.addEventListener('pointermove', e => { if (down || e.pointerType === 'mouse') show(e); });
   bar.addEventListener('pointerleave', () => { if (!down) hide(); });
   bar.addEventListener('pointerup', e => { if (!down) return; down = false; hide();
-    const { t } = at(e); if (isDay) setHour(Math.floor(t / H) * H); recPlay(t); });
+    const { t } = at(e); if (isDay) setHour(Math.floor(t / H) * H); recPlay(t, true); });
   bar.addEventListener('pointercancel', () => { down = false; hide(); });
   bar.addEventListener('keydown', e => {
     const step = isDay ? 15 * 60 : 30;
@@ -744,7 +759,7 @@ function drawEvents() {
   }));
   const empty = !list.length;
   $('ev-empty').hidden = !empty;
-  $('ev-empty').textContent = rec.detector && !rec.detector.running ? 'The detector on the Pi is not running, so no new activity is being marked.'
+  $('ev-empty').textContent = rec.detector && !rec.detector.running ? 'The detector on the server is not running, so no new activity is being marked.'
     : all.length ? 'Nothing of the selected kinds that day.' : 'No activity detected that day.';
   $('ev-prev').disabled = $('ev-next').disabled = !shownEvents().length;
   markCurrent();
@@ -756,7 +771,7 @@ function markCurrent() {
 }
 function playEvent(ev) {
   const h = Math.floor(ev.s / H) * H; if (h !== rec.hour) setHour(h);
-  recPlay(ev.s - PRE_ROLL);
+  recPlay(ev.s - PRE_ROLL, true);
 }
 function stepEvent(dir) {
   const p = curPos() ?? (dir > 0 ? -Infinity : Infinity), list = listedEvents();
@@ -813,42 +828,73 @@ document.addEventListener('visibilitychange', () => {       // hidden tab: stop 
 });
 
 // ---------- buffer ahead (experiment) ----------
-// With the switch on, a recording loads like a video site's used to on a slow connection: the server pulls it from the
-// camera as fast as the camera sends (~4-5x real time) into its RAM (/tmp: gone on a restart or power loss; the
-// recordings stay on the card), from the time asked for to the end of that hour, and this page appends it to a
-// MediaSource one hour long. The player's own controls show the hour and how far it has loaded; seeks inside what's
-// loaded are instant, seeks past it start a new buffer there (what's loaded already stays). Off: the camera's stream.
+// With the switch on, a recording loads like a video site's used to on a slow connection: the server pulls the selected
+// hour from the camera into its RAM (/tmp: gone on a restart or power loss; the recordings stay on the card) in 30 s
+// chunks, two at a time (the camera's limit: ~3.8x real time in total), in order of need: the chunk at the time asked
+// for, the one before and the next (so a 15 s skip either way lands on loaded video), then on to the end of the hour. This page
+// appends each chunk to one hour-long MediaSource, in the same order. A seek only reorders what's left: nothing
+// loaded is thrown away. The player's own controls show the hour and what's loaded. Off: the camera's stream.
 const MSC = window.ManagedMediaSource || window.MediaSource;
-if (/[?&]buffer=[01]\b/.test(location.search)) localStorage.setItem('camBuf', /buffer=1/.test(location.search) ? '1' : '0');
-const buf = { on: localStorage.getItem('camBuf') === '1', want: 0, ms: null, sb: null, h: null, ctl: null, start: 0, feedAt: 0, done: true };
+// The switch is kept on the server (/api/prefs) so every device shares it; localStorage only shows the last known value
+// until that answers.
+const urlBuf = location.search.match(/[?&]buffer=([01])\b/);
+if (urlBuf) localStorage.setItem('camBuf', urlBuf[1]);
+const buf = { on: localStorage.getItem('camBuf') === '1', broken: false, ms: null, sb: null, h: null, id: null,
+              chunks: [], failed: new Set(), got: new Set(), tries: new Map(), ctl: null, cur: null, pumping: null, want: null };
 const cacheSw = $('cache');
 cacheSw.checked = buf.on;
 if (!MSC) { cacheSw.disabled = true; $('cache-st').textContent = 'This browser can’t do it'; }
+function setBufPref(on, save) {
+  buf.on = on; buf.broken = false; cacheSw.checked = on; localStorage.setItem('camBuf', on ? '1' : '0');
+  if (save) api('/api/prefs', { buffer: on }).catch(() => toast('Couldn’t save the switch on the server', true));
+}
+if (urlBuf) setBufPref(urlBuf[1] === '1', true);
+else api('/api/prefs').then(r => {                      // another device may have changed it
+  if (typeof r.prefs.buffer === 'boolean' && r.prefs.buffer !== buf.on) { setBufPref(r.prefs.buffer, false); applyBuf(); }
+}).catch(() => {});
+// What the buffer does goes to the server's journal (journalctl -u mipc-cam | grep page), so a stall seen on a phone
+// can be read afterwards. Batched every 2 s.
+const tq = [];
+function tlog(...a) { tq.push(`${(performance.now() / 1000).toFixed(1)} ${a.join(' ')}`); }
+setInterval(() => { if (tq.length) api('/api/rec/log', { lines: tq.splice(0, 20) }).catch(() => {}); }, 2000);
+setInterval(() => { if (tq.length > 200) tq.splice(0, tq.length - 200); }, 10000);   // the server away: don't grow
+const vstate = () => { const b = cv.buffered, r = [];
+  for (let i = 0; i < b.length; i++) r.push(b.start(i).toFixed(1) + '-' + b.end(i).toFixed(1));
+  return `t=${cv.currentTime.toFixed(1)} rs=${cv.readyState} seeking=${cv.seeking} paused=${cv.paused} want=${buf.want} cur=${buf.cur ? buf.cur.i : '-'} buf=[${r.join(',')}]`; };
 const secs = t => (t - buf.h) / 1000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function inBuffered(x) {
   const b = cv.buffered;
   for (let i = 0; i < b.length; i++) if (x >= b.start(i) && x <= b.end(i) - 0.1) return true;
   return false;
 }
-function edge() {                                       // end of what this feed has loaded so far (seconds)
-  const b = cv.buffered, from = buf.feedAt;
-  let e = from;
-  for (let i = 0; i < b.length; i++) if (b.end(i) > e && b.start(i) <= e + 1) e = b.end(i);
-  return e;
+const cStart = c => secs(c.start), cEnd = c => secs(c.start + c.len);
+// loaded: read whole (the server ends a chunk's response cleanly only then) and still in the player around its middle
+// (the player may let go of old video; a chunk's video can end ~0.5 s short of its listed end)
+const loaded = c => buf.got.has(c.i) && inBuffered(Math.max(0, cStart(c)) + Math.min(c.len / 2000, 2));
+function order(x) {                                     // chunks in order of need from x (seconds), as the server does
+  const cs = buf.chunks, k = cs.findIndex(c => cEnd(c) > x);
+  if (k < 0) return [];
+  const o = cEnd(cs[k]) - x < 15 ? [k, k + 1, k - 1] : [k, k - 1, k + 1];   // what playback reaches soon, or a skip back
+  for (let i = k + 2; i < cs.length; i++) o.push(i);
+  return o.filter(i => i >= 0 && i < cs.length && !buf.failed.has(cs[i].i)).map(i => cs[i]);
 }
-const coming = x => !buf.done && x >= buf.feedAt - 1 && x <= Math.max(edge(), buf.want) + 30;   // being loaded: wait
+// Until the first video is in, the player may not take a position (iOS keeps currentTime at 0): use the one asked for
+const here = () => buf.want ?? cv.currentTime;
+const needed = () => order(here()).find(c => !loaded(c));
 function idle(sb) { return sb.updating ? new Promise(r => sb.addEventListener('updateend', r, { once: true })) : Promise.resolve(); }
 function newSource(h) {
   return new Promise(res => {
     stopFeed();
-    buf.h = h; buf.sb = null;
+    buf.h = h; buf.sb = null; buf.failed = new Set(); buf.got = new Set(); buf.tries = new Map(); buf.want = null;
+    buf.id = null; buf.chunks = [];                     // the old hour's list doesn't apply to this one
     const ms = buf.ms = new MSC();
     ms.addEventListener('sourceopen', () => { try { ms.duration = 3600; } catch (e) {} res(); }, { once: true });
     if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) { cv.disableRemotePlayback = true; cv.srcObject = ms; }
     else { if (cv.src.startsWith('blob:')) URL.revokeObjectURL(cv.src); cv.src = URL.createObjectURL(ms); }
   });
 }
-function stopFeed() { if (buf.ctl) buf.ctl.abort(); buf.ctl = null; buf.done = true; }
+function stopFeed() { if (buf.ctl) buf.ctl.abort(); buf.ctl = null; buf.cur = null; }
 function codecOf(d) {                                   // from the init segment: avc1 profile/level, AAC if present
   for (let i = 4; i + 4 <= d.length; i++) {
     if (d[i] !== 0x6d || d[i + 1] !== 0x6f || d[i + 2] !== 0x6f || d[i + 3] !== 0x76) continue;   // 'moov'
@@ -868,103 +914,165 @@ async function append(sb, chunk) {
     catch (e) {
       if (e.name !== 'QuotaExceededError' || tries > 30) throw e;
       const behind = cv.currentTime - 30;               // full: let go of what's well behind the playhead, then wait
-      if (behind > 1) { await idle(sb); sb.remove(0, behind); await idle(sb); }
-      await new Promise(r => setTimeout(r, 1000));
+      if (behind > 1) {
+        await idle(sb); sb.remove(0, behind); await idle(sb);
+        buf.chunks.forEach(c => { if (cStart(c) < behind) buf.got.delete(c.i); });
+      }
+      await sleep(1000);
     }
   }
 }
-async function feed(r) {
-  stopFeed();
-  const ctl = buf.ctl = new AbortController();
-  buf.done = false; buf.start = r.start_ms; buf.feedAt = Math.max(0, secs(r.start_ms));
-  const res = await fetch('/api/rec/buf.mp4?id=' + r.id, { signal: ctl.signal, cache: 'no-store' });
-  if (!res.ok) throw new Error(String(res.status));
-  const rd = res.body.getReader();
-  (async () => {
+async function readChunk(c, id) {                       // one chunk from the server into the player (tails it while it loads)
+  if ((buf.tries.get(c.i) || 0) >= 6) { buf.failed.add(c.i); return; }   // something's wrong with it: skip, don't loop
+  const ctl = buf.ctl = new AbortController(); buf.cur = c;
+  buf.got.delete(c.i);
+  const t0 = performance.now(); let bytes = 0, how = 'ended';
+  tlog('get', c.i, cStart(c).toFixed(1), vstate());
+  try {
+    const res = await fetch(`/api/rec/buf.mp4?id=${id}&c=${c.i}`, { signal: ctl.signal, cache: 'no-store' });
+    tlog('res', c.i, res.status, ((performance.now() - t0) / 1000).toFixed(1) + 's');
+    if (res.status === 410) { buf.failed.add(c.i); return; }
+    if (res.status === 409) { await sleep(200); return; }   // split by a seek: the new list is on its way
+    if (res.status === 404) { if (buf.id === id) { buf.id = null; recPlay(curPos() ?? buf.h); } return; }   // the server dropped it
+    if (!res.ok) { await sleep(1000); return; }
+    const rd = res.body.getReader();
     let head = new Uint8Array(0), first = true;
-    try {
-      for (;;) {
-        const { done, value } = await rd.read();
-        if (done) break;
-        let chunk = value;
-        if (first) {                                    // hold bytes until the init segment is complete
-          const h2 = new Uint8Array(head.length + value.length); h2.set(head); h2.set(value, head.length); head = h2;
-          const type = codecOf(head); if (!type) continue;
-          if (!buf.sb) {
-            if (!MSC.isTypeSupported(type)) throw new Error('unsupported ' + type);
-            buf.sb = buf.ms.addSourceBuffer(type);
-            buf.sb.appendWindowStart = 0;               // the camera's first segment can start before the hour
-          }
-          await idle(buf.sb); buf.sb.abort();           // a new feed: reset the parser, place it in the hour
-          buf.sb.timestampOffset = secs(r.start_ms);
-          chunk = head; first = false;
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (ctl.signal.aborted) { how = 'aborted'; break; }
+      if (done) { buf.got.add(c.i); how = 'whole'; break; }
+      bytes += value.length;
+      let chunk = value;
+      if (first) {                                      // hold bytes until the init segment is complete
+        const h2 = new Uint8Array(head.length + value.length); h2.set(head); h2.set(value, head.length); head = h2;
+        const type = codecOf(head); if (!type) continue;
+        if (!buf.sb) {
+          if (!MSC.isTypeSupported(type)) throw new Error('unsupported ' + type);
+          buf.sb = buf.ms.addSourceBuffer(type);
         }
-        if (ctl.signal.aborted) return;
-        await append(buf.sb, chunk);
+        await idle(buf.sb); buf.sb.abort();             // reset the parser; place this chunk in the hour
+        buf.sb.appendWindowStart = 0;                   // (the camera's first segment can start before the hour)
+        buf.sb.timestampOffset = cStart(c);
+        chunk = head; first = false;
       }
-    } catch (e) { if (e.name !== 'AbortError') console.warn('buffer feed', e); }
-    if (buf.ctl === ctl) buf.done = true;
-  })();
-}
-async function bufPlay(t) {
-  const h = Math.floor(t / H) * H;
-  if (fileMode && buf.h === h && (inBuffered(secs(t)) || coming(secs(t)))) {   // already loaded, or about to be
-    cv.currentTime = Math.max(0, secs(t)); cv.play().catch(() => {}); return;
+      await append(buf.sb, chunk);
+      if (buf.want != null && cv.readyState >= 1) {     // first video in: now the position sticks
+        if (Math.abs(cv.currentTime - buf.want) > 0.5) cv.currentTime = buf.want;
+        buf.want = null;
+      }
+    }
+  } catch (e) {
+    how = e.name;
+    if (e.name !== 'AbortError') { console.warn('buffer chunk', c.i, e); tlog('error', c.i, e.name, e.message); await sleep(1000); }
   }
-  const r = await api('/api/rec/buf', { t });
+  finally {
+    tlog('end', c.i, how, bytes, ((performance.now() - t0) / 1000).toFixed(1) + 's', vstate());
+    if (buf.ctl === ctl) { buf.ctl = null; buf.cur = null; }
+    if (loaded(c)) buf.tries.delete(c.i);
+    else if (!ctl.signal.aborted) buf.tries.set(c.i, (buf.tries.get(c.i) || 0) + 1);   // read, yet not in the player
+  }
+}
+async function pump(id) {                               // keep loading what's needed next until all of it is in
+  if (buf.pumping === id) return;
+  buf.pumping = id;
+  let told = Date.now();
+  while (fileMode && buf.id === id) {
+    if (Date.now() - told > 20e3) { told = Date.now(); tellServer(buf.h + here() * 1000); }   // still watching: keep fetching
+    const c = needed();
+    if (c) await readChunk(c, id); else await sleep(1000);
+  }
+  if (buf.pumping === id) buf.pumping = null;
+}
+function refocus() {                                    // the playhead moved: read the chunk it needs first
+  if (cv.readyState >= 1) buf.want = null;
+  const c = needed();
+  if (c && buf.cur && buf.cur.i !== c.i) stopFeed();
+}
+function takeChunks(r) {                                // the server's chunk list (a seek can split a chunk)
+  if (r.id !== buf.id) return false;
+  buf.chunks = r.chunks.map(([i, start, len]) => ({ i, start, len }));
+  return true;
+}
+const tellServer = t => api('/api/rec/buf', { t: Math.round(t) }).then(r => {
+  if (fileMode && !takeChunks(r)) recPlay(t);           // the server had dropped it (idle): start again
+  else refocus();
+}).catch(() => {});
+async function bufPlay(t, early) {
+  const h = Math.floor(t / H) * H;
+  if (fileMode && buf.h === h && buf.id != null && inBuffered(secs(t))) {   // already loaded: just go there
+    cv.currentTime = secs(t); cv.play().catch(() => {});
+    tellServer(t); refocus(); return;                       // and let the server fetch onward from here first
+  }
+  const r = await api('/api/rec/buf', { t });           // the same hour again only reorders the server's fetching
   rec.base = r.h; rec.origin = r.h;
   const d = Math.floor(r.h / DAY) * 86400;
   if (d !== rec.day) await loadDay(d);
   setHour(r.h);
   if (!fileMode) { setStream(''); fileMode = true; v.hidden = true; cv.hidden = false; }
-  if (buf.h !== r.h || !buf.ms) await newSource(r.h);
-  buf.want = secs(Math.max(t, r.start_ms));
-  await feed(r);
-  cv.currentTime = Math.max(0, secs(Math.max(t, r.start_ms))); cv.play().catch(() => {});
+  if (buf.h !== r.h || !buf.ms || buf.id !== r.id) await newSource(r.h);
+  buf.id = r.id; takeChunks(r);
+  // A new spot starts at the chunk's own start (the camera's segment, up to 8 s before t): it plays as soon as the
+  // first second arrives instead of after everything up to t. Loaded video, or a skip, goes to t exactly.
+  const c0 = buf.chunks.find(c => c.start + c.len > t);
+  const x = Math.max(0, secs(c0 && !inBuffered(secs(t)) && early ? c0.start : c0 ? Math.max(t, c0.start) : t));
+  tlog('play', t, 'chunk', c0 ? c0.i : '-', 'at', x.toFixed(1));
+  if (cv.readyState < 1) buf.want = x;
+  cv.currentTime = x;
+  refocus(); pump(r.id);
+  cv.play().catch(() => {});
 }
 function leaveFile() {
   if (!fileMode) return;
   fileMode = false; stopFeed();
   cv.pause(); cv.srcObject = null; if (cv.src.startsWith('blob:')) URL.revokeObjectURL(cv.src);
   cv.removeAttribute('src'); cv.load();
-  buf.ms = buf.sb = buf.h = null;
+  buf.ms = buf.sb = buf.h = buf.id = null; buf.chunks = [];
   cv.hidden = true; v.hidden = false;
   api('/api/rec/buf', { t: null }).catch(() => {});      // free the server's memory
 }
 cv.addEventListener('pause', () => { if (!fileMode || cv.seeking) return; rec.pos = curPos(); rec.paused = true; ppIcon(true); syncMedia(); });
 cv.addEventListener('play', () => { if (!fileMode) return; rec.paused = false; ppIcon(false); syncMedia(); });
-cv.addEventListener('seeking', () => {                  // the native scrubber: past what's loaded -> buffer from there
-  if (!fileMode || rec.busy) return;
+cv.addEventListener('seeking', () => {                  // the native scrubber / ±15 s: load from there first
+  if (!fileMode || rec.busy || buf.want != null) return;
   const x = cv.currentTime;
-  if (!inBuffered(x) && !coming(x)) recPlay(buf.h + x * 1000);
+  if (inBuffered(x)) return;
+  refocus(); tellServer(buf.h + x * 1000);
 });
-cv.addEventListener('error', () => {                    // something broke: back to the camera's stream
+cv.addEventListener('error', () => {                    // something broke: back to the camera's stream this time
   if (!fileMode) return;
   const p = rec.pos; leaveFile(); toast('Buffer failed: playing from the camera', true);
-  buf.on = false; cacheSw.checked = false; recPlay(p);
+  buf.broken = true; $('cache-st').textContent = 'Off for now: playing straight from the camera'; recPlay(p);
 });
-setInterval(() => {                                     // jump recording gaps; at the end of what's there, move on
-  if (!fileMode || rec.busy || rec.paused || cv.paused || cv.seeking || cv.readyState >= 3) return;
+let lastT = -1, stuck = 0;
+setInterval(() => {                                     // telemetry: say so when playback should run but doesn't
+  if (!fileMode || rec.paused) { stuck = 0; return; }
+  if (cv.currentTime === lastT) { if (++stuck % 3 === 0) tlog('stuck', stuck * 2 + 's', 'pumping=' + buf.pumping, vstate()); }
+  else stuck = 0;
+  lastT = cv.currentTime;
+}, 2000);
+setInterval(() => {                                     // step over holes; at the end of the hour, move on
+  // (also while seeking: a seek into a hole - no recording, or a part the camera couldn't play - never finishes)
+  if (!fileMode || rec.busy || rec.paused || cv.readyState >= 3 || buf.want != null || (cv.paused && !cv.seeking)) return;
   const x = cv.currentTime, b = cv.buffered;
   if (inBuffered(x)) return;
-  for (let i = 0; i < b.length; i++) if (b.start(i) > x && b.start(i) - x < 3600) {
-    if (!coming(x) || b.start(i) < edge()) { cv.currentTime = b.start(i) + 0.05; return; }
-  }
-  if (buf.done && x >= edge() - 0.5) {
-    const p = buf.h + x * 1000;
-    if (p > rec.nowMs - 20e3) { toast('Caught up: showing live'); $('view-live').click(); }
-    else recPlay(p + 1000);
-  }
+  for (let i = 0; i < b.length; i++) if (b.start(i) > x && b.start(i) - x < 1.5) { tlog('hop', x.toFixed(1), b.start(i).toFixed(1)); cv.currentTime = b.start(i) + 0.05; return; }
+  const c = buf.chunks.find(c => !buf.failed.has(c.i) && cEnd(c) > x + 0.3);
+  if (c && cStart(c) <= x + 0.3) return;                 // its video is on the way
+  if (c) { tlog('skip hole', x.toFixed(1), cStart(c).toFixed(1)); cv.currentTime = cStart(c) + 0.05; return; }  // nothing recorded here: on to the next recording
+  const p = buf.h + x * 1000;
+  if (p > rec.nowMs - 20e3) { toast('Caught up: showing live'); $('view-live').click(); }
+  else recPlay(p + 1000, true);                         // the next recording (the server moves on to its hour)
 }, 500);
-cacheSw.addEventListener('change', () => {
-  buf.on = cacheSw.checked; localStorage.setItem('camBuf', buf.on ? '1' : '0'); $('cache-st').textContent = '';
+function applyBuf() {                                   // switch the recording now playing over to the new setting
   if (!rec.on) return;
+  if (rec.busy) { setTimeout(applyBuf, 300); return; }   // a recording is starting: switch it once it has
   const p = curPos(), paused = rec.paused;
   if (!buf.on) leaveFile();
   else if (!fileMode) setStream('');
   if (p == null) return;
   if (paused) rec.pos = p; else recPlay(p);
-});
+}
+cacheSw.addEventListener('change', () => { setBufPref(cacheSw.checked, true); $('cache-st').textContent = ''; applyBuf(); });
 
 // ---------- OS media controls ----------
 // Media Session = what the OS shows as "Now Playing": iOS/iPadOS lock screen + Control Center, macOS Control
@@ -995,7 +1103,7 @@ function syncMedia() {
     ms.metadata = new MediaMetadata({
       title: rec.on ? 'Recording · ' + (p != null ? fmtHM.format(p) : '') : 'Live',
       artist: 'Camera', album: rec.on && p != null ? fmtD.format(p) : location.hostname,
-      artwork: cur ? [{ src: '/cam/api/frame.jpeg?src=' + cur, sizes: '1920x1080', type: 'image/jpeg' }] : [] });
+      artwork: cur ? [{ src: G2 + '/api/frame.jpeg?src=' + cur, sizes: '1920x1080', type: 'image/jpeg' }] : [] });
     act('play', userPlay); act('pause', userPause);
     act('seekbackward', rec.on ? d => skip(-(d.seekOffset || 30)) : null);
     act('seekforward', rec.on ? d => skip(d.seekOffset || 30) : null);
