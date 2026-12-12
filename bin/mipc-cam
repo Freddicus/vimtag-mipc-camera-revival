@@ -664,8 +664,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def download(self, q):
-        # a plain link, so the browser streams the file to disk: no custom header, but marked same-origin
-        if self.headers.get('Sec-Fetch-Site') != 'same-origin' or self.headers.get('Origin') not in (None, CFG['origin']):
+        # a plain link (so the browser streams it to disk), so no custom header. Browsers don't all label a download
+        # link's request same-origin (Safari has sent none or no label), so refuse only one labelled as another site's.
+        if self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site') or self.headers.get('Origin') not in (None, CFG['origin']):
             return self.reply(403, {'ok': False})
         try:
             t, dur = int(q['t'][0]), int(q['dur'][0])
