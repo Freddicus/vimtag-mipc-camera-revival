@@ -557,11 +557,33 @@ def flip(want):
     return with_cam(f)
 
 
+def version():
+    """Which code this is, for the page: {commit, date, modified} from VERSION beside the install (written when
+    installing, e.g. /opt/mipc-cam/VERSION: "<commit> <YYYY-MM-DD>", "-modified" after the commit if the checkout had
+    changes), else from git when run straight from a checkout; None if neither."""
+    here = os.path.dirname(os.path.realpath(sys.argv[0]))
+    try:
+        with open(os.path.join(here, '..', 'VERSION')) as f:
+            v = f.read().split()
+    except OSError:
+        try:
+            git = lambda *a: subprocess.run(['git', '-C', here, *a], capture_output=True, text=True, timeout=3).stdout
+            v = git('log', '-1', '--format=%h %cs').split()
+            if v and git('status', '--porcelain', '--untracked-files=no').strip():
+                v[0] += '-modified'
+        except (OSError, subprocess.SubprocessError):
+            v = []
+    if len(v) < 2 or not re.fullmatch(r'[0-9a-f]{7,64}(-modified)?', v[0]) or not re.fullmatch(r'\d{4}-\d\d-\d\d', v[1]):
+        return None
+    return {'commit': v[0].split('-')[0], 'date': v[1], 'modified': v[0].endswith('-modified')}
+
+
 def page_config():
     """What the viewer page needs to know about this install (it has no build step to bake these in)."""
     return {'stream_prefix': CFG['stream_prefix'],
             'go2rtc_path': urlsplit(CFG['go2rtc_api']).path.rsplit('/api', 1)[0],
-            'embed_origin': CFG['embed_origin'] or None}
+            'embed_origin': CFG['embed_origin'] or None,
+            'version': version()}
 
 
 def set_clock():

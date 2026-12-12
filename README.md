@@ -96,6 +96,7 @@ sudo /opt/mipc-cam/bin/pip install mipc-camera-client-local
 sudo install -m 755 bin/mipc-cam /opt/mipc-cam/bin/mipc-cam
 sudo sed -i '1s|.*|#!/opt/mipc-cam/bin/python -I|' /opt/mipc-cam/bin/mipc-cam
 sudo ln -s /opt/mipc-cam/bin/mipc-cam /usr/local/bin/mipc-cam
+git log -1 --format='%h %cs' | sudo tee /opt/mipc-cam/VERSION    # optional: the page shows which version runs
 ```
 
 [`mipc-camera-client-local`](https://pypi.org/project/mipc-camera-client-local/) is an independent Python client

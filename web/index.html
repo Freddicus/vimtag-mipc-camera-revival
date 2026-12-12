@@ -352,7 +352,8 @@
     </section>
     <p class="about">This page is open source: <a href="https://github.com/Freddicus/vimtag-mipc-camera-revival"
       target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">vimtag-mipc-camera-revival</a> on GitHub,
-      with how it works and how to set it up.</p>
+      with how it works and how to set it up.<span id="ver" hidden><br>Running <span id="ver-c"></span>, from
+      <span id="ver-d"></span>.</span></p>
   </aside>
 </div>
 <div class="toast" id="toast" role="status"></div>
@@ -365,6 +366,14 @@ const G2 = CFG.go2rtc_path ?? '/cam', PFX = CFG.stream_prefix || 'camera';
 await import(G2 + '/video-stream.js');
 const $ = id => document.getElementById(id);
 $('q-hd').value = PFX; $('q-sd').value = PFX + '_sub';
+if (CFG.version) {                                      // which code the server runs (the deployed commit)
+  const { commit, date, modified } = CFG.version;
+  $('ver-c').replaceChildren(modified ? `${commit} with local changes` : Object.assign(document.createElement('a'), {
+    href: 'https://github.com/Freddicus/vimtag-mipc-camera-revival/commit/' + commit, textContent: commit,
+    target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer' }));
+  $('ver-d').textContent = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', dateStyle: 'medium' }).format(new Date(date + 'T12:00Z'));
+  $('ver').hidden = false;
+}
 if (new URLSearchParams(location.search).has('debug')) {
   document.documentElement.dataset.debug = '1';   // ?debug: show script errors on the page
   const show = m => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99;margin:0;padding:6px;background:#7f1d1d;color:#fff;font-size:12px;white-space:pre-wrap'; d.textContent = m; document.body.append(d); };
