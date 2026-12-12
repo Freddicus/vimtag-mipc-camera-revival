@@ -10,7 +10,8 @@ https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
   mipc-cam mp4 TOKEN SECONDS           write SECONDS of SD-card recording from TOKEN to stdout as fragmented MP4
   mipc-cam buf FILE TOKEN:START:LEN... fragmented MP4 of recording runs to FILE as fast as the camera sends, each
                                        run placed at START minus the first START (gaps stay gaps); `serve` runs one
-                                       per chunk for buffer-ahead playback
+                                       per chunk for buffer-ahead playback (with $MIPC_PLAY_URL: the first run's
+                                       replay URL, from serve's own login)
   mipc-cam days | day YYYY-MM-DD       list recording days / one day's recorded spans (debugging)
   mipc-cam clock                       set the camera's clock from this machine's (run hourly: no NTP offline)
   mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN;
@@ -440,7 +441,10 @@ def buf_file(path, pieces):
     try:
         for token, start, length in pieces:
             out.piece(start - origin)
-            url = connect().get_playback_url(token, protocol='rtmp')
+            # `serve` hands over a replay URL from its own login for the first piece (saves logging in again)
+            url = os.environ.pop('MIPC_PLAY_URL', None) or connect().get_playback_url(token, protocol='rtmp')
+            if not url.startswith('rtmp://'):
+                raise ValueError('bad replay URL')
             try:
                 replay_flv(url, out, max_ms=length)
             except BrokenPipeError:
@@ -702,8 +706,8 @@ def page_log(who, b):
 
 # ---- buffer-ahead playback ----
 BUF_DIR = CFG['buf_dir']            # with PrivateTmp and a tmpfs /tmp: RAM only, gone on restart
-BUF_IDLE = 3600                     # drop the buffer after this long unused
-BUF_WATCH = 45                      # fetch only while a page has asked within this long (it checks in every 20 s):
+BUF_IDLE = 3600                     # drop a buffer after this long unused
+BUF_WATCH = 45                      # fetch only while its page has asked within this long (it checks in every 20 s):
                                     # a closed or backgrounded page stops tying up the camera
 BUF_BPS = 200_000                   # bytes per second of recording to allow for (measured ~150 kB/s at 1080p)
 BUF_MARGIN = 96e6                   # leave this much of /tmp free; past it, chunks far from the playhead are let go
@@ -711,49 +715,81 @@ BUF_CHUNK_MS = 30_000               # chunk size: whole camera segments (~8 s ea
 BUF_WORKERS = 2                     # camera replays at once. Measured 2026-12-12: 1 -> 2.8x real time,
                                     # 2 -> 3.8x in total, 4 -> 3.8x (the camera's own limit; each just gets slower).
                                     # 3 was tried: after stops, new replays then sometimes took 40 s+ to start
+BUF_MAX = 2                         # buffers at once, one per open page (say a phone and a laptop); they share the
+                                    # workers. A third page's buffer replaces the one used least recently
+_SID = re.compile(r'[A-Za-z0-9-]{1,40}')
+
+
+class _Buf:
+    """One page's buffer: its selected hour as chunks, in time order: [{i (id), token, cid, start, len, segs,
+    state (todo/fetching/done/failed), proc, run}]."""
+    def __init__(self, gen, sid, h, chunks):
+        self.gen, self.sid, self.h, self.chunks = gen, sid, h, chunks
+        self.t, self.used = h, time.time()
+
+    def order(self):
+        """Chunk indexes in order of need, from self.t: the chunk at t, then the one after it when playback will
+        reach it within 15 s, else the one before it (a 15 s skip back), then onward to the end of the hour."""
+        cs = self.chunks
+        k = next((i for i, c in enumerate(cs) if c['start'] + c['len'] > self.t), None)
+        if k is None:
+            return []
+        near = [k + 1, k - 1] if cs[k]['start'] + cs[k]['len'] - self.t < 15_000 else [k - 1, k + 1]
+        return [i for i in [k] + near + list(range(k + 2, len(cs))) if 0 <= i < len(cs)]
+
+    def rank(self, c):
+        """How soon this buffer needs chunk c (0 = now); chunks it won't need come last."""
+        o = self.order()
+        n = self.chunks.index(c) if c in self.chunks else -1
+        return o.index(n) if n in o else len(self.chunks)
+
+    def find(self, i):
+        return next((c for c in self.chunks if c['i'] == i), None)
+
+    def view(self):
+        return {'id': self.gen, 'h': self.h, 'chunks': [[c['i'], c['start'], c['len'], c['state']] for c in self.chunks]}
 
 
 class PlayBuffer:
-    """The selected hour, in chunks of up to 30 s, each its own fragmented MP4 in RAM. BUF_WORKERS threads fetch
-    them in order of need: the chunk at the time asked for, the one before it and the next one (the one before
-    first when a 15 s skip back would land in it), then on to the end of the hour; never earlier ones unless asked for. A new time in the same
-    hour only reorders what's left (if no worker is free for the chunk needed now, the farthest fetch is stopped);
-    nothing fetched is thrown away until another hour is chosen. Fetching pauses when no page has asked for
-    BUF_WATCH seconds."""
-    def __init__(self):
+    """Buffers for up to BUF_MAX pages, each the page's selected hour in chunks of up to 30 s, each chunk its own
+    fragmented MP4 in RAM. BUF_WORKERS threads fetch chunks in order of need: across pages, the chunk each page
+    needs soonest comes first. A new time in the same hour only reorders what's left (if no worker is free for the
+    chunk needed now, the fetch needed least is stopped); nothing fetched is thrown away until that page chooses
+    another hour or leaves. Fetching for a page pauses when it hasn't asked for BUF_WATCH seconds."""
+    def __init__(self, threads=True):
         self.lock = threading.Condition()
-        self.gen, self.h, self.t, self.used, self.ids = 0, None, 0, 0.0, 0
-        self.chunks = []                                 # in time order: [{i (id), token, start, len, segs, state, proc}]
+        self.gen, self.ids, self.bufs = 0, 0, {}         # bufs: gen -> _Buf
         os.makedirs(BUF_DIR, exist_ok=True)
         for f in os.listdir(BUF_DIR):
             os.unlink(f'{BUF_DIR}/{f}')
-        threading.Thread(target=self.janitor, daemon=True).start()
-        for _ in range(BUF_WORKERS):
-            threading.Thread(target=self.worker, daemon=True).start()
+        if threads:
+            threading.Thread(target=self.janitor, daemon=True).start()
+            for _ in range(BUF_WORKERS):
+                threading.Thread(target=self.worker, daemon=True).start()
 
-    def _path(self, i):
-        return f'{BUF_DIR}/{self.gen}-{i}.mp4'
+    @staticmethod
+    def _path(b, i):
+        return f'{BUF_DIR}/{b.gen}-{i}.mp4'
 
-    def _stop(self, c):                                  # with the lock held: back to the queue, partial file gone
+    def _stop(self, b, c):                               # with the lock held: back to the queue, partial file gone
         if c['proc'] and c['proc'].poll() is None:
             c['proc'].terminate()
-        c['proc'], c['state'] = None, 'todo'
+        c['proc'], c['run'], c['state'] = None, None, 'todo'
         try:
-            os.unlink(self._path(c['i']))
+            os.unlink(self._path(b, c['i']))
         except OSError:
             pass
 
-    def _drop(self):                                     # with the lock held
-        for c in self.chunks:
-            if c['proc'] and c['proc'].poll() is None:
-                c['proc'].terminate()
-        self.gen += 1
-        self.h, self.chunks = None, []
+    def _drop(self, b):                                  # with the lock held
+        for c in b.chunks:
+            self._stop(b, c)
+        self.bufs.pop(b.gen, None)
         for f in os.listdir(BUF_DIR):
-            try:
-                os.unlink(f'{BUF_DIR}/{f}')
-            except OSError:
-                pass
+            if f.startswith(f'{b.gen}-'):
+                try:
+                    os.unlink(f'{BUF_DIR}/{f}')
+                except OSError:
+                    pass
         self.lock.notify_all()
 
     def _plan(self, h, after=None):
@@ -771,39 +807,26 @@ class PlayBuffer:
                 c['segs'].append((start, token))
             else:
                 out.append({'token': token, 'cid': cid, 'start': start, 'len': end - start, 'segs': [(start, token)],
-                            'state': 'todo', 'proc': None})
+                            'state': 'todo', 'proc': None, 'run': None})
         for c in out:
             self.ids += 1
             c['i'] = self.ids
         return out
 
-    def _split(self, t):
+    def _split(self, b, t):
         """The camera starts a replay only at a segment (~8 s): split the queued chunk holding t at t's segment, so
         a seek waits for at most one segment before t, not the whole chunk."""
-        for n, c in enumerate(self.chunks):
+        for n, c in enumerate(b.chunks):
             if c['start'] <= t < c['start'] + c['len'] and c['state'] == 'todo':
                 at = [x for x in c['segs'] if x[0] <= t][-1]
                 k = c['segs'].index(at)
                 if k:
                     self.ids += 1
                     tail = dict(c, i=self.ids, token=at[1], start=at[0], len=c['start'] + c['len'] - at[0],
-                                segs=c['segs'][k:])
+                                segs=c['segs'][k:], tries=0)
                     c['len'], c['segs'] = at[0] - c['start'], c['segs'][:k]
-                    self.chunks.insert(n + 1, tail)
+                    b.chunks.insert(n + 1, tail)
                 return
-
-    def _order(self):
-        """Chunk indexes in order of need, from self.t."""
-        cs = self.chunks
-        k = next((i for i, c in enumerate(cs) if c['start'] + c['len'] > self.t), None)
-        if k is None:
-            return []
-        # next: the chunk after when playback will reach it within 15 s, else the one before (a 15 s skip back)
-        near = [k + 1, k - 1] if cs[k]['start'] + cs[k]['len'] - self.t < 15_000 else [k - 1, k + 1]
-        return [i for i in [k] + near + list(range(k + 2, len(cs))) if 0 <= i < len(cs)]
-
-    def _view(self):
-        return {'id': self.gen, 'h': self.h, 'chunks': [[c['i'], c['start'], c['len'], c['state']] for c in self.chunks]}
 
     @staticmethod
     def _free():
@@ -811,121 +834,159 @@ class PlayBuffer:
         return fs.f_bavail * fs.f_frsize
 
     def _room(self, c):
-        """With the lock held: make room in /tmp for chunk c by letting go of finished chunks far from the playhead
-        (fetched again if wanted later). False if there's nothing to let go."""
+        """With the lock held: make room in /tmp for chunk c by letting go of finished chunks far from their page's
+        playhead (fetched again if wanted later). False if there's nothing to let go."""
         need = BUF_MARGIN + c['len'] / 1000 * BUF_BPS
-        keep = {self.chunks[n]['i'] for n in self._order()[:6]}
+        keep = {b.chunks[n]['i'] for b in self.bufs.values() for n in b.order()[:6]}
         while self._free() < need:
-            far = [x for x in self.chunks if x['state'] == 'done' and x['i'] not in keep]
+            far = [(abs(x['start'] - b.t), b, x) for b in self.bufs.values() for x in b.chunks
+                   if x['state'] == 'done' and x['i'] not in keep]
             if not far:
                 return False
-            self._stop(max(far, key=lambda x: abs(x['start'] - self.t)))
+            _, b, x = max(far, key=lambda f: f[0])
+            self._stop(b, x)
         return True
 
-    def _find(self, i):
-        return next((c for c in self.chunks if c['i'] == i), None)
+    def _next(self):
+        """With the lock held: (buffer, chunk) to fetch next: the chunk some watched page needs soonest (ties: the
+        page that asked last), or (None, None)."""
+        best = None
+        for b in self.bufs.values():
+            if time.time() - b.used >= BUF_WATCH:
+                continue
+            for r, n in enumerate(b.order()):
+                if b.chunks[n]['state'] == 'todo':
+                    if best is None or (r, -b.used) < best[0]:
+                        best = ((r, -b.used), b, b.chunks[n])
+                    break
+        return (best[1], best[2]) if best else (None, None)
 
-    def start(self, t):
+    def start(self, t, sid=''):
+        """Page `sid` wants to watch from t (None: it's done)."""
+        if not isinstance(sid, str) or sid and not _SID.fullmatch(sid):
+            raise ValueError('bad page id')
         if t is None:
             with self.lock:
-                self._drop()
+                for b in [b for b in self.bufs.values() if b.sid == sid]:
+                    self._drop(b)
             return {'id': None}
         t = max(int(t), seg_at(t)[0])                    # in a gap: the next recording (404 if none); refreshes today's list
         h = t // 3600_000 * 3600_000
         with self.lock:
-            if h != self.h:
-                self._drop()
+            b = next((b for b in self.bufs.values() if b.sid == sid), None)
+            if b and b.h != h:
+                self._drop(b)
+                b = None
+            if b is None:
                 chunks = self._plan(h)
                 if not chunks:
                     raise LookupError('no recording at or after that time')
+                while len(self.bufs) >= BUF_MAX:
+                    self._drop(min(self.bufs.values(), key=lambda x: x.used))
                 if self._free() < BUF_MARGIN + BUF_CHUNK_MS / 1000 * BUF_BPS:
                     raise MemoryError('not enough free memory on the server')
-                self.h, self.chunks = h, chunks
-            elif self.chunks:                            # today's hour: add what the camera recorded since
-                last = self.chunks[-1]
-                self.chunks += self._plan(h, after=last['start'] + last['len'] + 1)
-            self._split(t)
-            self.t, self.used = t, time.time()
-            # the chunk needed now, if no worker is free for it: stop the one fetch farthest from here. Only one:
-            # the camera seems to keep serving a stopped replay for a while, so each stop costs a session
-            order = self._order()
-            busy = [c for c in self.chunks if c['state'] == 'fetching']
-            if order and self.chunks[order[0]]['state'] == 'todo' and len(busy) >= BUF_WORKERS:
-                self._stop(max(busy, key=lambda c: abs(c['start'] - t)))
+                self.gen += 1
+                b = self.bufs[self.gen] = _Buf(self.gen, sid, h, chunks)
+            elif b.chunks:                               # today's hour: add what the camera recorded since
+                last = b.chunks[-1]
+                b.chunks += self._plan(h, after=last['start'] + last['len'] + 1)
+            self._split(b, t)
+            b.t, b.used = t, time.time()
+            # the chunk needed now, if no worker is free for it: stop the fetch needed least (by any page), unless
+            # that one is needed now too. Only one: the camera seems to keep serving a stopped replay for a while
+            order = b.order()
+            busy = [(o.rank(c), o, c) for o in self.bufs.values() for c in o.chunks if c['state'] == 'fetching']
+            if order and b.chunks[order[0]]['state'] == 'todo' and len(busy) >= BUF_WORKERS:
+                r, o, c = max(busy, key=lambda x: x[0])
+                if r > 0:
+                    self._stop(o, c)
             self.lock.notify_all()
-            return self._view()
+            return b.view()
 
     def worker(self):
         while True:
             with self.lock:
-                c = None
+                b = c = None
                 while c is None:
-                    if time.time() - self.used < BUF_WATCH:
-                        c = next((self.chunks[i] for i in self._order() if self.chunks[i]['state'] == 'todo'), None)
-                        if c and not self._room(c):
-                            c = None                     # /tmp is full of chunks we still need: wait
+                    b, c = self._next()
+                    if c and not self._room(c):
+                        c = None                         # /tmp is full of chunks still needed: wait
                     if c is None:
                         self.lock.wait(5)
-                gen, path = self.gen, self._path(c['i'])
+                run = c['run'] = object()                # this attempt (a stop or a drop clears it)
                 c['state'] = 'fetching'
+            # A replay URL from the server's own login: the chunk's process then starts without logging in (~0.5 s)
+            try:
+                url = with_cam(lambda cam: cam.get_playback_url(c['token'], protocol='rtmp'))
+            except Exception:
+                url = None                               # the process logs in itself
+            with self.lock:
+                if c['run'] is not run or self.bufs.get(b.gen) is not b:
+                    continue                             # stopped meanwhile
+                path = self._path(b, c['i'])
+                env = dict(os.environ, MIPC_PLAY_URL=url) if url else None
                 p = c['proc'] = subprocess.Popen(
-                    [sys.executable, os.path.abspath(sys.argv[0]), 'buf', path, f"{c['token']}:{c['start']}:{c['len']}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    [sys.executable, '-I', os.path.abspath(sys.argv[0]), 'buf', path, f"{c['token']}:{c['start']}:{c['len']}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env)
             _, err = p.communicate()
             with self.lock:
-                if gen == self.gen and c['proc'] is p:   # not dropped, not stopped in favour of another chunk
-                    c['proc'] = None
-                    why = [x for x in err.splitlines() if not x.startswith('P ')]
-                    if p.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 4096:
-                        c['state'] = 'done'
-                        if why:
-                            print(f"buffer chunk {c['i']} {c['token']}: {'; '.join(why)[-300:]}", file=sys.stderr, flush=True)
-                    else:                                # the camera sometimes refuses one: try twice more
-                        c['tries'] = c.get('tries', 0) + 1
-                        c['state'] = 'todo' if c['tries'] < 3 else 'failed'
-                        print(f"buffer chunk {c['i']} {c['token']} failed (rc {p.returncode}, try {c['tries']}): "
-                              f"{'; '.join(why)[-300:] or 'no output'}", file=sys.stderr, flush=True)
-                        try:
-                            os.unlink(path)
-                        except OSError:
-                            pass
-                    self.lock.notify_all()
+                if c['run'] is not run or self.bufs.get(b.gen) is not b:
+                    continue                             # stopped in favour of another chunk, or dropped
+                c['proc'] = c['run'] = None
+                why = [x for x in err.splitlines() if not x.startswith('P ')]
+                if p.returncode == 0 and os.path.exists(path) and os.path.getsize(path) > 4096:
+                    c['state'] = 'done'
+                    if why:
+                        print(f"buffer chunk {c['i']} {c['token']}: {'; '.join(why)[-300:]}", file=sys.stderr, flush=True)
+                else:                                    # the camera sometimes refuses one: try twice more
+                    c['tries'] = c.get('tries', 0) + 1
+                    c['state'] = 'todo' if c['tries'] < 3 else 'failed'
+                    print(f"buffer chunk {c['i']} {c['token']} failed (rc {p.returncode}, try {c['tries']}): "
+                          f"{'; '.join(why)[-300:] or 'no output'}", file=sys.stderr, flush=True)
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.lock.notify_all()
 
     def reader(self, gen, i):
         """(path, state) of chunk id i of buffer gen; state None when that buffer is gone, 'gone' when the chunk was
         split since (the page asks again with the new list)."""
         with self.lock:
-            if gen != self.gen:
+            b = self.bufs.get(gen)
+            if not b:
                 return None, None
-            c = self._find(i)
+            c = b.find(i)
             if not c:
                 return None, 'gone'
-            self.used = time.time()
-            return self._path(i), c['state']
+            b.used = time.time()
+            return self._path(b, i), c['state']
 
     def covering(self, t, dur):
-        """Finished chunks, back to back, that hold [t, t + dur s]: ([paths], start_ms of the first) or (None, None)."""
+        """Finished chunks of any page's buffer, back to back, that hold [t, t + dur s]: ([paths], start_ms of the
+        first) or (None, None)."""
         end = t + dur * 1000
         with self.lock:
-            run = []
-            for c in self.chunks:
-                if c['start'] + c['len'] <= t:
-                    continue
-                if c['state'] != 'done' or (run and c['start'] - (run[-1]['start'] + run[-1]['len']) > 2000) or \
-                        (not run and c['start'] > t + 1000):
-                    return None, None
-                run.append(c)
-                if c['start'] + c['len'] >= end - 500:
-                    self.used = time.time()
-                    return [self._path(x['i']) for x in run], run[0]['start']
+            for b in sorted(self.bufs.values(), key=lambda x: -x.used):
+                run = []
+                for c in b.chunks:
+                    if c['start'] + c['len'] <= t:
+                        continue
+                    if c['state'] != 'done' or (run and c['start'] - (run[-1]['start'] + run[-1]['len']) > 2000) or \
+                            (not run and c['start'] > t + 1000):
+                        break
+                    run.append(c)
+                    if c['start'] + c['len'] >= end - 500:
+                        b.used = time.time()
+                        return [self._path(b, x['i']) for x in run], run[0]['start']
             return None, None
 
     def janitor(self):
         while True:
             time.sleep(60)
             with self.lock:
-                if self.chunks and time.time() - self.used > BUF_IDLE:
-                    self._drop()
+                for b in [b for b in self.bufs.values() if time.time() - b.used > BUF_IDLE]:
+                    self._drop(b)
 
 
 play_buffer = None                  # created by serve()
@@ -949,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def body(self, limit=4096):
         n = int(self.headers.get('Content-Length') or 0)
-        if n > limit:
+        if not 0 <= n <= limit:
             raise ValueError('too large')
         return json.loads(self.rfile.read(n) or b'{}')
 
@@ -993,7 +1054,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == '/api/rec/play':
                 return self.reply(200, {'ok': True} | rec_play(self.body()['t']))
             if u.path == '/api/rec/buf':
-                return self.reply(200, {'ok': True} | play_buffer.start(self.body().get('t')))
+                b = self.body()
+                return self.reply(200, {'ok': True} | play_buffer.start(b.get('t'), b.get('s', '')))
         except Exception as e:
             return self.fail(e)
         return self.reply(404, {'ok': False})

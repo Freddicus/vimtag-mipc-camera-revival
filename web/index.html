@@ -513,7 +513,7 @@ const dayLabel = d => { const n = Math.floor(rec.nowMs / DAY) * DAY - d * 1000;
   return n === 0 ? 'Today' : n === DAY ? 'Yesterday' : fmtD.format(d * 1000); };
 
 function curPos() {
-  if (fileMode) return buf.h != null && cv.readyState >= 1 && !cv.seeking ? buf.h + cv.currentTime * 1000 : rec.pos;
+  if (fileMode) return buf.o != null && cv.readyState >= 1 && !cv.seeking ? buf.o + cv.currentTime * 1000 : rec.pos;
   if (rec.paused || rec.start == null) return rec.pos;
   const el = vid();
   if (!el || el.readyState < 2 || el.paused) return rec.pos ?? rec.start;
@@ -840,7 +840,15 @@ const MSC = window.ManagedMediaSource || window.MediaSource;
 const urlBuf = location.search.match(/[?&]buffer=([01])\b/);
 if (urlBuf) localStorage.setItem('camBuf', urlBuf[1]);
 const buf = { on: localStorage.getItem('camBuf') === '1', broken: false, ms: null, sb: null, h: null, id: null,
-              chunks: [], failed: new Set(), got: new Set(), tries: new Map(), ctl: null, cur: null, pumping: null, want: null };
+              o: null, chunks: [], failed: new Set(), got: new Set(), partial: new Set(), done: new Set(), tries: new Map(), ctl: null, cur: null,
+              pumping: null, want: null };
+// This page's own buffer on the server (another device has its own): an id for as long as the page is open
+const PAGE = crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+// How much of the hour the player holds: browsers cap a page's video (Chrome ~150 MB, about 16 minutes of this
+// camera's) and past that drop what they choose. So read only this far around the playhead; the server's RAM
+// holds the rest of the hour, ready to read in a moment.
+// If the player still drops video it was given inside that window, its limit is smaller: the window shrinks.
+const BEHIND = 60; let ahead = 300;
 const cacheSw = $('cache');
 cacheSw.checked = buf.on;
 if (!MSC) { cacheSw.disabled = true; $('cache-st').textContent = 'This browser can’t do it'; }
@@ -861,7 +869,7 @@ setInterval(() => { if (tq.length > 200) tq.splice(0, tq.length - 200); }, 10000
 const vstate = () => { const b = cv.buffered, r = [];
   for (let i = 0; i < b.length; i++) r.push(b.start(i).toFixed(1) + '-' + b.end(i).toFixed(1));
   return `t=${cv.currentTime.toFixed(1)} rs=${cv.readyState} seeking=${cv.seeking} paused=${cv.paused} want=${buf.want} cur=${buf.cur ? buf.cur.i : '-'} buf=[${r.join(',')}]`; };
-const secs = t => (t - buf.h) / 1000;
+const secs = t => (t - buf.o) / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function inBuffered(x) {
   const b = cv.buffered;
@@ -869,9 +877,11 @@ function inBuffered(x) {
   return false;
 }
 const cStart = c => secs(c.start), cEnd = c => secs(c.start + c.len);
-// loaded: read whole (the server ends a chunk's response cleanly only then) and still in the player around its middle
-// (the player may let go of old video; a chunk's video can end ~0.5 s short of its listed end)
-const loaded = c => buf.got.has(c.i) && inBuffered(Math.max(0, cStart(c)) + Math.min(c.len / 2000, 2));
+// loaded: read whole (the server ends a chunk's response cleanly only then) and still in the player near its start
+// (the player may let go of old video; a chunk's video can end ~0.5 s short of its listed end). `partial`: read
+// whole, yet the player kept nothing there (video it can't place): don't read it again and again.
+const probe = c => Math.max(0, cStart(c)) + Math.min(c.len / 2000, 2);
+const loaded = c => buf.got.has(c.i) && (buf.partial.has(c.i) || inBuffered(probe(c)));
 function order(x) {                                     // chunks in order of need from x (seconds), as the server does
   const cs = buf.chunks, k = cs.findIndex(c => cEnd(c) > x);
   if (k < 0) return [];
@@ -881,15 +891,24 @@ function order(x) {                                     // chunks in order of ne
 }
 // Until the first video is in, the player may not take a position (iOS keeps currentTime at 0): use the one asked for
 const here = () => buf.want ?? cv.currentTime;
-const needed = () => order(here()).find(c => !loaded(c));
+const needed = () => { const x = here();
+  // behind the playhead, only what was never read: video the player let go of there comes back if you go there
+  const c = order(x).find(c => !loaded(c) && cEnd(c) > x - BEHIND && cStart(c) < x + ahead && !(cEnd(c) <= x && buf.done.has(c.i)));
+  if (c && cStart(c) > x && buf.done.has(c.i) && ahead > 60) {   // ahead, read whole before, gone now: the player let go
+    ahead = Math.max(60, Math.round(ahead * 0.7)); tlog('dropped', c.i, 'window now', ahead + 's');
+  }
+  return c; };
 function idle(sb) { return sb.updating ? new Promise(r => sb.addEventListener('updateend', r, { once: true })) : Promise.resolve(); }
-function newSource(h) {
+// The timeline starts at o: the hour, or its first segment when that starts in the hour before. (Video before 0 is
+// cut off, and with it everything up to the next keyframe, 8 s on: the hour's first seconds would never play.)
+function newSource(h, o) {
   return new Promise(res => {
     stopFeed();
-    buf.h = h; buf.sb = null; buf.failed = new Set(); buf.got = new Set(); buf.tries = new Map(); buf.want = null;
+    buf.h = h; buf.o = o; buf.sb = null; buf.failed = new Set(); buf.got = new Set(); buf.partial = new Set(); buf.done = new Set();
+    buf.tries = new Map(); buf.want = null;
     buf.id = null; buf.chunks = [];                     // the old hour's list doesn't apply to this one
     const ms = buf.ms = new MSC();
-    ms.addEventListener('sourceopen', () => { try { ms.duration = 3600; } catch (e) {} res(); }, { once: true });
+    ms.addEventListener('sourceopen', () => { try { ms.duration = (h + H - o) / 1000; } catch (e) {} res(); }, { once: true });
     if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) { cv.disableRemotePlayback = true; cv.srcObject = ms; }
     else { if (cv.src.startsWith('blob:')) URL.revokeObjectURL(cv.src); cv.src = URL.createObjectURL(ms); }
   });
@@ -907,26 +926,29 @@ function codecOf(d) {                                   // from the init segment
   }
   return null;
 }
-async function append(sb, chunk) {
+const aborted = sig => { if (sig.aborted) throw new DOMException('stopped', 'AbortError'); };
+async function append(sb, chunk, sig) {
   for (let tries = 0; ; tries++) {
-    await idle(sb);
+    await idle(sb); aborted(sig);
     try { sb.appendBuffer(chunk); return idle(sb); }
     catch (e) {
-      if (e.name !== 'QuotaExceededError' || tries > 30) throw e;
-      const behind = cv.currentTime - 30;               // full: let go of what's well behind the playhead, then wait
-      if (behind > 1) {
-        await idle(sb); sb.remove(0, behind); await idle(sb);
-        buf.chunks.forEach(c => { if (cStart(c) < behind) buf.got.delete(c.i); });
-      }
-      await sleep(1000);
+      if (e.name !== 'QuotaExceededError' || tries > 10) throw e;
+      // full anyway: let go of what's outside the window around the playhead, then try again
+      const x = cv.currentTime, from = Math.max(0, x - BEHIND), to = x + ahead;
+      tlog('full', vstate());
+      await idle(sb);
+      if (from > 1) { sb.remove(0, from); await idle(sb); }
+      if (to < ms_end()) { sb.remove(to, ms_end()); await idle(sb); }
+      await sleep(500); aborted(sig);
     }
   }
 }
+const ms_end = () => (buf.h + H - buf.o) / 1000;
 async function readChunk(c, id) {                       // one chunk from the server into the player (tails it while it loads)
   if ((buf.tries.get(c.i) || 0) >= 6) { buf.failed.add(c.i); return; }   // something's wrong with it: skip, don't loop
   const ctl = buf.ctl = new AbortController(); buf.cur = c;
   buf.got.delete(c.i);
-  const t0 = performance.now(); let bytes = 0, how = 'ended';
+  const t0 = performance.now(); let bytes = 0, how = 'ended', seen = false;
   tlog('get', c.i, cStart(c).toFixed(1), vstate());
   try {
     const res = await fetch(`/api/rec/buf.mp4?id=${id}&c=${c.i}`, { signal: ctl.signal, cache: 'no-store' });
@@ -940,7 +962,7 @@ async function readChunk(c, id) {                       // one chunk from the se
     for (;;) {
       const { done, value } = await rd.read();
       if (ctl.signal.aborted) { how = 'aborted'; break; }
-      if (done) { buf.got.add(c.i); how = 'whole'; break; }
+      if (done) { buf.got.add(c.i); buf.done.add(c.i); how = 'whole'; break; }
       bytes += value.length;
       let chunk = value;
       if (first) {                                      // hold bytes until the init segment is complete
@@ -955,7 +977,8 @@ async function readChunk(c, id) {                       // one chunk from the se
         buf.sb.timestampOffset = cStart(c);
         chunk = head; first = false;
       }
-      await append(buf.sb, chunk);
+      await append(buf.sb, chunk, ctl.signal);
+      seen ||= inBuffered(probe(c));
       if (buf.want != null && cv.readyState >= 1) {     // first video in: now the position sticks
         if (Math.abs(cv.currentTime - buf.want) > 0.5) cv.currentTime = buf.want;
         buf.want = null;
@@ -968,8 +991,9 @@ async function readChunk(c, id) {                       // one chunk from the se
   finally {
     tlog('end', c.i, how, bytes, ((performance.now() - t0) / 1000).toFixed(1) + 's', vstate());
     if (buf.ctl === ctl) { buf.ctl = null; buf.cur = null; }
-    if (loaded(c)) buf.tries.delete(c.i);
-    else if (!ctl.signal.aborted) buf.tries.set(c.i, (buf.tries.get(c.i) || 0) + 1);   // read, yet not in the player
+    if (how === 'whole' && !seen && !inBuffered(probe(c)) && cEnd(c) > cv.currentTime) { buf.partial.add(c.i); tlog('partial', c.i); }
+    if (how === 'whole' || how === 'aborted' || how === 'AbortError') buf.tries.delete(c.i);
+    else buf.tries.set(c.i, (buf.tries.get(c.i) || 0) + 1);   // an error or a refusal: after 6, skip it
   }
 }
 async function pump(id) {                               // keep loading what's needed next until all of it is in
@@ -977,7 +1001,7 @@ async function pump(id) {                               // keep loading what's n
   buf.pumping = id;
   let told = Date.now();
   while (fileMode && buf.id === id) {
-    if (Date.now() - told > 20e3) { told = Date.now(); tellServer(buf.h + here() * 1000); }   // still watching: keep fetching
+    if (Date.now() - told > 20e3) { told = Date.now(); tellServer(buf.o + here() * 1000); }   // still watching: keep fetching
     const c = needed();
     if (c) await readChunk(c, id); else await sleep(1000);
   }
@@ -993,7 +1017,7 @@ function takeChunks(r) {                                // the server's chunk li
   buf.chunks = r.chunks.map(([i, start, len]) => ({ i, start, len }));
   return true;
 }
-const tellServer = t => api('/api/rec/buf', { t: Math.round(t) }).then(r => {
+const tellServer = t => api('/api/rec/buf', { t: Math.round(t), s: PAGE }).then(r => {
   if (fileMode && !takeChunks(r)) recPlay(t);           // the server had dropped it (idle): start again
   else refocus();
 }).catch(() => {});
@@ -1003,13 +1027,14 @@ async function bufPlay(t, early) {
     cv.currentTime = secs(t); cv.play().catch(() => {});
     tellServer(t); refocus(); return;                       // and let the server fetch onward from here first
   }
-  const r = await api('/api/rec/buf', { t });           // the same hour again only reorders the server's fetching
-  rec.base = r.h; rec.origin = r.h;
+  const r = await api('/api/rec/buf', { t, s: PAGE }); // the same hour again only reorders the server's fetching
+  const o = Math.min(r.h, r.chunks.length ? r.chunks[0][1] : r.h);
+  rec.base = r.h; rec.origin = o;
   const d = Math.floor(r.h / DAY) * 86400;
   if (d !== rec.day) await loadDay(d);
   setHour(r.h);
   if (!fileMode) { setStream(''); fileMode = true; v.hidden = true; cv.hidden = false; }
-  if (buf.h !== r.h || !buf.ms || buf.id !== r.id) await newSource(r.h);
+  if (buf.h !== r.h || !buf.ms || buf.id !== r.id) await newSource(r.h, o);
   buf.id = r.id; takeChunks(r);
   // A new spot starts at the chunk's own start (the camera's segment, up to 8 s before t): it plays as soon as the
   // first second arrives instead of after everything up to t. Loaded video, or a skip, goes to t exactly.
@@ -1026,9 +1051,9 @@ function leaveFile() {
   fileMode = false; stopFeed();
   cv.pause(); cv.srcObject = null; if (cv.src.startsWith('blob:')) URL.revokeObjectURL(cv.src);
   cv.removeAttribute('src'); cv.load();
-  buf.ms = buf.sb = buf.h = buf.id = null; buf.chunks = [];
+  buf.ms = buf.sb = buf.h = buf.o = buf.id = null; buf.chunks = [];
   cv.hidden = true; v.hidden = false;
-  api('/api/rec/buf', { t: null }).catch(() => {});      // free the server's memory
+  api('/api/rec/buf', { t: null, s: PAGE }).catch(() => {});   // free this page's buffer on the server
 }
 cv.addEventListener('pause', () => { if (!fileMode || cv.seeking) return; rec.pos = curPos(); rec.paused = true; ppIcon(true); syncMedia(); });
 cv.addEventListener('play', () => { if (!fileMode) return; rec.paused = false; ppIcon(false); syncMedia(); });
@@ -1036,7 +1061,7 @@ cv.addEventListener('seeking', () => {                  // the native scrubber /
   if (!fileMode || rec.busy || buf.want != null) return;
   const x = cv.currentTime;
   if (inBuffered(x)) return;
-  refocus(); tellServer(buf.h + x * 1000);
+  refocus(); tellServer(buf.o + x * 1000);
 });
 cv.addEventListener('error', () => {                    // something broke: back to the camera's stream this time
   if (!fileMode) return;
@@ -1056,10 +1081,10 @@ setInterval(() => {                                     // step over holes; at t
   const x = cv.currentTime, b = cv.buffered;
   if (inBuffered(x)) return;
   for (let i = 0; i < b.length; i++) if (b.start(i) > x && b.start(i) - x < 1.5) { tlog('hop', x.toFixed(1), b.start(i).toFixed(1)); cv.currentTime = b.start(i) + 0.05; return; }
-  const c = buf.chunks.find(c => !buf.failed.has(c.i) && cEnd(c) > x + 0.3);
-  if (c && cStart(c) <= x + 0.3) return;                 // its video is on the way
+  const c = buf.chunks.find(c => !buf.failed.has(c.i) && !buf.partial.has(c.i) && cEnd(c) > x + 0.3);
+  if (c && cStart(c) <= x + 0.3) return;                 // its video is on the way (partial: skipped like a hole)
   if (c) { tlog('skip hole', x.toFixed(1), cStart(c).toFixed(1)); cv.currentTime = cStart(c) + 0.05; return; }  // nothing recorded here: on to the next recording
-  const p = buf.h + x * 1000;
+  const p = buf.o + x * 1000;
   if (p > rec.nowMs - 20e3) { toast('Caught up: showing live'); $('view-live').click(); }
   else recPlay(p + 1000, true);                         // the next recording (the server moves on to its hour)
 }, 500);

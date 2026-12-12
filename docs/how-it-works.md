@@ -165,14 +165,25 @@ How the server and page use that:
 - **Chunks.** `serve` splits the selected hour into chunks of whole segments (one recording file, no gap, up to
   30 s, so ~24 s). When a seek lands inside a queued chunk, it splits that chunk at the seek's segment, so a new
   spot waits for at most one segment before it, not the whole chunk.
+- **One buffer per page.** Each open page has its own buffer (two at most; a third replaces the one used least
+  recently), so a phone and a laptop can watch different hours. The two workers serve them both, taking whichever
+  chunk some page needs soonest, and a seek never stops another page's fetch of what it's watching.
 - **Order of need.** Two workers each run `mipc-cam buf` for one chunk: the chunk at the time asked for first,
   then the one after it if playback will reach it within 15 s, else the one before it (a 15 s skip back lands
   there), then onward to the end of the hour. Earlier chunks are fetched only if asked for. A seek in the same
   hour reorders what's left; if no worker is free for the chunk needed now, the one fetch farthest away is
   stopped. Nothing fetched is thrown away until another hour is chosen.
+- **A replay URL from the server's login.** Each chunk's process gets its replay URL from `serve`, which stays
+  logged in, instead of logging in itself: about half a second less per chunk.
 - **Retiming and fragments.** `mipc-cam buf` shifts the FLV timestamps so the chunk starts at 0 and gaps stay gaps;
   ffmpeg writes fragmented MP4 with 1-second fragments (keyframe-only fragments would hold back the first 8 s).
-  The page puts each chunk in place with `timestampOffset`, so chunks can arrive in any order.
+  The page puts each chunk in place with `timestampOffset`, so chunks can arrive in any order. The page's timeline
+  starts at the hour's first segment when that begins in the hour before: video placed before zero is cut, and
+  with it everything up to the next keyframe, so the hour's first seconds would never play.
+- **The browser's limit.** Browsers cap the video one page may hold (Chrome about 150 MB, some 16 minutes of this
+  camera's), then drop what they choose. So the page reads only about 5 minutes ahead and 1 minute behind the
+  playhead; the rest stays in the server's RAM, a moment away. If the browser still drops video it was given
+  inside that window, the window shrinks.
 - **Whole or not.** `GET /api/rec/buf.mp4` streams a chunk with chunked transfer encoding while it's being
   fetched. The final zero-length chunk is sent only when the camera's part is complete; a fetch stopped in favour
   of another ends without it, so the browser reports a network error and the page knows to fetch it again later.
