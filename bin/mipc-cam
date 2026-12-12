@@ -467,21 +467,41 @@ STEP, SPEED = 12, 30
 MOVES = {'left': (-STEP, 0), 'right': (STEP, 0), 'up': (0, STEP), 'down': (0, -STEP)}
 _lock = threading.Lock()
 _client = None
+_down_until = 0.0
+CAM_WAIT = 8                        # seconds a request waits for its turn with the camera (one at a time)
+CAM_RETRY = 5                       # after a failed login, answer "not answering" at once for this long
+
+
+class CameraBusy(Exception):
+    """The camera is busy with other requests (or not answering them): try again shortly."""
 
 
 def with_cam(fn):
-    """Run fn(camera) on the shared login; on failure log in again once (expired session, camera rebooted)."""
-    global _client
-    with _lock:
+    """Run fn(camera) on the shared login, one request at a time. If the session had expired (or the camera
+    rebooted), log in again once. While the camera doesn't answer, requests fail fast instead of queueing up behind
+    each other's login timeouts (two addresses x 4 s each)."""
+    global _client, _down_until
+    if not _lock.acquire(timeout=CAM_WAIT):
+        raise CameraBusy('camera busy')
+    try:
         for attempt in (1, 2):
-            try:
-                if _client is None:
+            fresh = _client is None
+            if fresh:
+                if time.time() < _down_until:
+                    raise CameraBusy('camera not answering')
+                try:
                     _client = connect(timeout=4)
+                except Exception:
+                    _down_until = time.time() + CAM_RETRY
+                    raise
+            try:
                 return fn(_client)
             except Exception:
                 _client = None
-                if attempt == 2:
+                if fresh or attempt == 2:            # a new login failing again won't be helped by another
                     raise
+    finally:
+        _lock.release()
 
 
 def _lvl(v):
@@ -1018,6 +1038,8 @@ class Handler(BaseHTTPRequestHandler):
         print(f'{self.command} {self.path}: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
         if isinstance(e, MemoryError):
             return self.reply(507, {'ok': False, 'err': str(e)})
+        if isinstance(e, CameraBusy):
+            return self.reply(503, {'ok': False, 'err': str(e)})
         if isinstance(e, LookupError) and not isinstance(e, KeyError):
             return self.reply(404, {'ok': False, 'err': str(e)})
         code = 400 if isinstance(e, (ValueError, KeyError, TypeError)) else 502

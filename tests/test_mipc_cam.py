@@ -190,5 +190,69 @@ class BufferTest(unittest.TestCase):
         self.assertEqual(self.pb.covering(H0 + 5000, 120), (None, None))
 
 
+class CameraLockTest(unittest.TestCase):
+    def setUp(self):
+        self.logins = 0
+        self.saved = (m.connect, m.CAM_WAIT)
+        m._client, m._down_until = None, 0.0
+
+    def tearDown(self):
+        m.connect, m.CAM_WAIT = self.saved
+        m._client, m._down_until = None, 0.0
+
+    def login(self, ok=True):
+        def connect(timeout=6):
+            self.logins += 1
+            if not ok:
+                raise TimeoutError('no answer')
+            return object()
+        m.connect = connect
+
+    def test_while_the_camera_is_down_requests_fail_at_once(self):
+        self.login(ok=False)
+        with self.assertRaises(TimeoutError):
+            m.with_cam(lambda c: 1)
+        for _ in range(5):
+            with self.assertRaises(m.CameraBusy):
+                m.with_cam(lambda c: 1)
+        self.assertEqual(self.logins, 1)                   # one login attempt, not one per request
+
+    def test_a_request_waits_only_so_long_for_its_turn(self):
+        import time
+        m.CAM_WAIT = 0.2
+        m._lock.acquire()
+        try:
+            t = time.time()
+            with self.assertRaises(m.CameraBusy):
+                m.with_cam(lambda c: 1)
+            self.assertLess(time.time() - t, 1)
+        finally:
+            m._lock.release()
+
+    def test_an_expired_session_logs_in_again_once(self):
+        self.login()
+        m._client = 'old session'
+        calls = []
+
+        def fn(c):
+            calls.append(c)
+            if c == 'old session':
+                raise ConnectionError('session expired')
+            return 'ok'
+        self.assertEqual(m.with_cam(fn), 'ok')
+        self.assertEqual(self.logins, 1)
+
+    def test_no_second_try_after_a_fresh_login(self):
+        self.login()
+        tries = []
+
+        def fn(c):
+            tries.append(c)
+            raise ValueError('refused')
+        with self.assertRaises(ValueError):
+            m.with_cam(fn)
+        self.assertEqual(len(tries), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

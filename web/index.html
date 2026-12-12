@@ -110,6 +110,8 @@
   .text { display: flex; gap: 8px; } .text input { flex: 1; min-width: 0; font: inherit; font-size: 16px; color: var(--ink); background: var(--bg);
     border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
   .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+  .about { color: var(--muted); font-size: 13px; margin: 0; padding: 14px 0 16px; border-top: 1px solid var(--line); }
+  .about a { color: var(--ink); text-underline-offset: 2px; white-space: nowrap; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0 0 12px; font-size: 14px; }
   dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
   .toast { position: fixed; left: 50%; bottom: max(18px, env(safe-area-inset-bottom)); transform: translateX(-50%);
@@ -348,6 +350,9 @@
       <button class="danger" id="reboot">Reboot camera</button>
       <p class="hint">Takes about a minute; the picture comes back by itself.</p>
     </section>
+    <p class="about">This page is open source: <a href="https://github.com/Freddicus/vimtag-mipc-camera-revival"
+      target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">vimtag-mipc-camera-revival</a> on GitHub,
+      with how it works and how to set it up.</p>
   </aside>
 </div>
 <div class="toast" id="toast" role="status"></div>
