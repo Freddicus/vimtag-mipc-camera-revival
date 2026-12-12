@@ -13,8 +13,12 @@ This project brings the camera back with no cloud and no plugin:
 - **A modern control page:** pan/tilt, day/night, picture settings, flip, on-screen clock and caption, microphone
   level, and a status card. Dangerous settings (password, Wi-Fi, firmware, factory reset, cloud pairing) are
   deliberately left out.
-- **Playback of the camera's own SD-card recordings:** a day picker, a 24-hour and a 1-hour timeline, skip and
-  pause, and **Save** as MP4. The recordings come straight off the card in the camera. Nothing is re-recorded.
+- **Playback of the camera's own SD-card recordings:** a day picker, the day as two strips of hours (AM and PM)
+  that show at a glance what's recorded, a 1-hour timeline, skip and pause, and **Save** as MP4. The recordings
+  come straight off the card in the camera. Nothing is re-recorded.
+- **Optional activity markers:** a small detector on the server watches the live picture and marks people,
+  vehicles, animals and other motion on the timelines, with a thumbnail of each and buttons to jump between them.
+  It runs on the CPU and stays on your network.
 - **Your OS's media controls:** Now Playing on the lock screen and in Control Center, keyboard media keys, AirPods,
   and the skip buttons in the picture-in-picture window.
 
@@ -54,12 +58,16 @@ flowchart LR
     P -- "/api/" --> M["mipc-cam serve"]
     G -- "runs: mipc-cam relay / replay" --> C["Camera"]
     M -- "ccm API: settings, recording lists" --> C
+    G -- "sub stream" --> D["mipc-detect<br/>(optional)"]
+    D -. "events, thumbnails" .-> M
 ```
 
 - **go2rtc** turns the camera's streams into WebRTC and MSE for browsers. To get video, it runs `mipc-cam relay`
   (live) and `mipc-cam replay` (recordings), which talk to the camera.
 - **`mipc-cam serve`** is a small API for the viewer page: settings, pan/tilt and recording lists. It also picks
   which playback slot plays which recording.
+- **`mipc-detect`** (optional) watches the sub stream and stores activity events that `mipc-cam serve` hands to
+  the page.
 - **nginx** serves the page and passes only a whitelisted part of go2rtc to browsers. go2rtc's full API can add
   streams and run programs, so a browser must never reach it.
 
@@ -131,12 +139,38 @@ Turn on **Record to SD card** in the page's Camera card. That sets the camera to
 schedule made in the vendor app also works; the page tells you if one is set.) The camera writes 8-second segments
 to its card and overwrites the oldest when it's full. At about 9 MB a minute (1080p plus audio), a 32 GB card holds roughly two days.
 
+### 7. Optional: activity markers
+
+`mipc-detect` looks for motion in the sub stream (640x360, five frames a second). While something moves, it runs
+[YOLOX-tiny](https://github.com/Megvii-BaseDetection/YOLOX) (Apache-2.0) to tell people, vehicles and animals
+apart. On a Raspberry Pi 5 that's about 6% of one core while the scene is still, and about 0.2 s per check while
+something moves. It marks what happens from the moment it runs; it doesn't scan old recordings.
+
+```sh
+sudo python3 -m venv /opt/mipc-detect/venv
+sudo /opt/mipc-detect/venv/bin/pip install numpy opencv-python-headless onnxruntime
+sudo curl -fL -o /opt/mipc-detect/yolox_tiny.onnx \
+  https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx
+sha256sum /opt/mipc-detect/yolox_tiny.onnx
+# 427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7
+sudo install -m 755 bin/mipc-detect /usr/local/bin/mipc-detect
+/opt/mipc-detect/venv/bin/python -I /usr/local/bin/mipc-detect --image any-photo-with-people.jpg
+sudo systemctl enable --now mipc-detect      # its unit file came with step 4
+```
+
+It keeps the sub stream open all the time, so the camera serves one more stream than before. Events and
+thumbnails are kept for 21 days. The service may only connect to this machine, which also stops the telemetry
+that onnxruntime tries to send. Without it, the page simply has no Activity section.
+
 ## Using it
 
 Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Recordings** starts playing the last minute.
 
-- Tap or drag on the **day** bar to jump to a time, and the **hour** bar for precision. Blue is recorded, and the
-  hatched area is the future.
+- Tap an hour in the **AM** or **PM** strip to play it. Each hour is a small timeline of its own: blue is recorded,
+  dark is a gap, coloured ticks are activity. Tap or drag on the **hour** bar below for precision; ‹ and › step
+  an hour. The hatched area is the future.
+- With `mipc-detect`, **Activity** lists what it saw that day, newest first. Tap one to play from 3 seconds before
+  it. **Prev** and **Next** (or the [ and ] keys) step through them, and the chips choose which kinds show.
 - Nothing of the page's sits over the video: it uses the browser's own player controls, including full screen
   and, in Recordings, a scrubber across the day. ← and → skip 30 seconds, Space pauses, F goes full screen.
 - **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
@@ -147,7 +181,8 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
 
 **Is this safe?** Everything stays on your network. The API answers only same-origin requests from your viewer
 page. The proxy refuses everything of go2rtc's except video for the six known stream names. And settings that
-could lock you out or brick the camera aren't exposed at all.
+could lock you out or brick the camera aren't exposed at all. `mipc-detect` can't reach anything
+beyond this machine.
 
 **15 fps?** That's the camera's firmware limit for the main stream (the sub stream is about 5 fps). Nothing here
 re-encodes video.

@@ -9,7 +9,8 @@
      others), whose live view needed a dead NPAPI/Flash plugin. https://github.com/Freddicus/vimtag-mipc-camera-revival
      Expects, on the same origin (see config/nginx): /cam/ = go2rtc (base_path /cam), /api/ = `mipc-cam serve`.
      Video: go2rtc's player, WebRTC with MSE as automatic fallback. Streams: camera (main), camera_sub, and
-     camera_rec1-4 (SD-card playback slots). #recordings opens straight into the recordings. -->
+     camera_rec1-4 (SD-card playback slots). #recordings opens straight into the recordings.
+     Activity markers come from the optional mipc-detect (/api/rec/events); without it that section stays hidden. -->
 <style>
   /* Look taken from the camera itself: graphite lens housing, warm white plastic, a red tally for live,
      the status LED's blue for footage on the card, amber for the playhead. One family: Archivo (served locally). */
@@ -139,13 +140,13 @@
   .tl-cap { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; }
   .tl { position: relative; height: 44px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line);
     cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; overflow: hidden; }
-  .tl .span { position: absolute; top: 0; bottom: 0; background: rgba(76,184,255,.42); border-left: 1px solid var(--led);
+  .tl .span, .mini .span { position: absolute; top: 0; bottom: 0; background: rgba(76,184,255,.42); border-left: 1px solid var(--led);
     border-right: 1px solid var(--led); min-width: 2px; }
   .tl .tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid rgba(236,235,230,.08); }
   .tl .zoom { position: absolute; top: 0; bottom: 0; background: rgba(236,235,230,.08); outline: 1px solid rgba(236,235,230,.45);
     outline-offset: -1px; pointer-events: none; }
   .tl .head { position: absolute; top: -1px; bottom: -1px; width: 3px; margin-left: -1.5px; background: var(--head); pointer-events: none; }
-  .tl .now { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, transparent 0 5px,
+  .tl .now, .mini .now { position: absolute; top: 0; bottom: 0; right: 0; background: repeating-linear-gradient(135deg, transparent 0 5px,
     rgba(236,235,230,.05) 5px 10px); pointer-events: none; }
   .tl .hover, .tl .tip { display: none; }
   .tl .hover { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(236,235,230,.75); pointer-events: none; }
@@ -155,6 +156,67 @@
   .tl-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
   .tl-axis span:first-child { transform: none; }
   .rec-note { color: var(--muted); font-size: 13px; margin: 0; max-width: 70ch; }
+
+  /* activity from the detector: one colour per kind, kept clear of live red, footage blue and playhead amber */
+  .c-people { --c: #ff7ab8; } .c-vehicles { --c: #b99cff; } .c-animals { --c: #5fe0a0; } .c-motion { --c: #8f948f; }
+  .tl .evm, .mini .evm { position: absolute; bottom: 4px; height: 10px; min-width: 3px; margin-left: -1px; border-radius: 2px;
+    background: var(--c); pointer-events: none; box-shadow: 0 0 0 1px rgba(32,35,39,.55); }
+  .tl .evm.c-motion { height: 5px; opacity: .85; }
+  /* The day as two reels, AM over PM: one continuous strip each, cut into hour cells. The footage bands line up across
+     a reel like tape, so gaps read at a glance. Phones: each reel wraps to two rows of six. */
+  .reels { display: grid; gap: 8px; }
+  .reel { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; }
+  .reel .half { color: var(--muted); font-size: 13px; font-weight: 600; }
+  .cells { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 10px;
+    background: var(--surface); overflow: hidden; }
+  @media (max-width: 600px) { .cells { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .cells .cell:nth-child(n+7) { border-top: 1px solid var(--line); } .cells .cell:nth-child(7) { border-left: 0; } }
+  .cells .cell { position: relative; min-height: 46px; padding: 6px 0 0; border: 0; border-left: 1px solid var(--line); border-radius: 0;
+    background: none; display: grid; grid-template-rows: 1fr auto; text-align: left; color: var(--ink); }
+  .cells .cell:first-child { border-left: 0; }
+  .cells .cell:hover { background: var(--raised); }
+  .cell .lbl { padding: 0 7px; display: flex; align-items: baseline; gap: 4px; font-size: 16px; font-weight: 650;
+    font-stretch: 80%; font-variant-numeric: tabular-nums; line-height: 1; }
+  .cell .dots { display: flex; gap: 3px; align-self: center; }
+  .cell .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+  .cell .mini { position: relative; height: 10px; background: rgba(0,0,0,.3); overflow: hidden; }
+  .mini .span { border: 0; min-width: 1px; }
+  .mini .evm { bottom: 0; height: 100%; min-width: 2px; margin-left: 0; border-radius: 0; box-shadow: none; }
+  .mini .evm.c-motion { height: 45%; }
+  .mini .head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--head); display: none; }
+  .cell.empty .lbl { color: var(--muted); font-weight: 500; }
+  .cell[aria-pressed=true] { background: var(--raised); box-shadow: inset 0 2px 0 var(--ink); }
+  .cell[aria-pressed=true] .lbl { color: var(--ink); }
+  .cell:disabled { opacity: .3; cursor: default; } .cell:disabled:hover { background: none; }
+  .cells .cell:focus-visible { outline-offset: -2px; }
+  .hnav { display: inline-flex; align-items: center; gap: 4px; }
+  .hnav button { min-height: 30px; min-width: 34px; padding: 2px 8px; border-radius: 7px; font-size: 15px; line-height: 1; }
+  #tl-hour .evm { height: 14px; } #tl-hour .evm.c-motion { height: 6px; }
+  .ev { display: grid; gap: 10px; } .ev[hidden] { display: none; }
+  .ev-head { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+  .ev-title { font-size: 18px; margin: 0; font-weight: 700; font-stretch: 112%; }
+  .ev-sum { color: var(--muted); font-size: 14px; margin-right: auto; }
+  .ev-filter { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ev-filter input { position: absolute; opacity: 0; pointer-events: none; }
+  .ev-filter label { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 5px 12px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: 14px; font-weight: 600; cursor: pointer; }
+  .ev-filter label::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--c); opacity: .3; }
+  .ev-filter input:checked + label { color: var(--ink); border-color: color-mix(in srgb, var(--c) 55%, var(--line)); }
+  .ev-filter input:checked + label::before { opacity: 1; }
+  .ev-filter input:focus-visible + label { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .ev-nav { display: flex; gap: 6px; }
+  .ev-nav button { min-height: 40px; padding: 7px 12px; }
+  .ev-list { display: flex; gap: 10px; overflow-x: auto; padding: 2px 2px 6px; scroll-snap-type: x proximity;
+    scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  .ev-card { flex: 0 0 168px; padding: 0; min-height: 0; text-align: left; border: 0; border-radius: 0; background: none;
+    scroll-snap-align: start; display: grid; gap: 6px; }
+  .ev-card:hover { background: none; } .ev-card:hover img { filter: brightness(1.12); }
+  .ev-card img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: var(--surface);
+    border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line); border-bottom: 3px solid var(--c); }
+  .ev-card .meta { display: grid; gap: 1px; }
+  .ev-card b { font-size: 14px; } .ev-card span { color: var(--muted); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .ev-card[aria-current=true] img { outline: 2px solid var(--head); outline-offset: 2px; }
+  .ev-empty { color: var(--muted); font-size: 13px; margin: 0; }
 </style>
 </head>
 <body>
@@ -206,15 +268,25 @@
             </div></details>
         </div>
       </div>
+      <div class="reels" id="hours" role="group" aria-label="Hours of the day. Blue: recorded. Ticks: activity."></div>
       <div class="tl-wrap">
-        <div class="tl-cap"><span>Whole day</span><span>tap to jump</span></div>
-        <div class="tl" id="tl-day" role="slider" aria-label="Day timeline" tabindex="0"></div>
-        <div class="tl-axis" id="ax-day"></div>
-      </div>
-      <div class="tl-wrap">
-        <div class="tl-cap"><span id="hour-cap">Hour</span><span>tap to jump</span></div>
+        <div class="tl-cap"><span class="hnav"><button id="h-prev" aria-label="Previous hour">‹</button><span id="hour-cap">Hour</span><button id="h-next" aria-label="Next hour">›</button></span><span>tap or drag to jump</span></div>
         <div class="tl" id="tl-hour" role="slider" aria-label="Hour timeline" tabindex="0"></div>
         <div class="tl-axis" id="ax-hour"></div>
+      </div>
+      <div class="ev" id="ev" aria-label="Activity found by the detector" hidden>
+        <div class="ev-head">
+          <h2 class="ev-title">Activity</h2><span class="ev-sum" id="ev-sum"></span>
+          <div class="ev-nav"><button id="ev-prev" aria-label="Previous event ([ key)">‹ Prev</button><button id="ev-next" aria-label="Next event (] key)">Next ›</button></div>
+        </div>
+        <div class="ev-filter" role="group" aria-label="Show on the timelines">
+          <input type="checkbox" id="f-people" value="people"><label for="f-people" class="c-people">People</label>
+          <input type="checkbox" id="f-vehicles" value="vehicles"><label for="f-vehicles" class="c-vehicles">Vehicles</label>
+          <input type="checkbox" id="f-animals" value="animals"><label for="f-animals" class="c-animals">Animals</label>
+          <input type="checkbox" id="f-motion" value="motion"><label for="f-motion" class="c-motion">Other motion</label>
+        </div>
+        <div class="ev-list" id="ev-list"></div>
+        <p class="ev-empty" id="ev-empty" hidden></p>
       </div>
       <p class="rec-note" id="rec-note">Recordings come straight off the camera's own SD card (set it to record continuously).</p>
     </section>
@@ -383,6 +455,7 @@ addEventListener('keydown', e => {
   if (rec.on) {                                  // recordings: ←/→ = 30 s, space = pause/play
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); skip(e.key === 'ArrowLeft' ? -30 : 30); }
     else if (e.key === ' ' && !e.target.matches('button')) { e.preventDefault(); togglePause(); }
+    else if (e.key === '[' || e.key === ']') { e.preventDefault(); stepEvent(e.key === ']' ? 1 : -1); }
     return;
   }
   if (!keys[e.key]) return;
@@ -391,8 +464,8 @@ addEventListener('keydown', e => {
 
 // ---------- recordings (the camera's own SD card; see `mipc-cam replay`) ----------
 // Times are the camera's labels: local wall-clock time written as if it were UTC, so format them in UTC.
-const rec = { on: false, paused: false, days: [], day: null, spans: [], nowMs: 0, hour: null,
-              start: null, t0: null, pos: null, busy: false, hiddenAt: 0 };
+const rec = { on: false, paused: false, days: [], day: null, spans: [], events: [], detector: null, nowMs: 0, hour: null,
+              start: null, t0: null, pos: null, busy: false, hiddenAt: 0, tick: 0 };
 const fmtT = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit', second: '2-digit' });
 const fmtHM = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' });
 const fmtH = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', hour: 'numeric' });
@@ -456,8 +529,12 @@ async function loadDays() {
   $('days').querySelectorAll('button').forEach((b, i) => b.dataset.day = rec.days[i]);
 }
 async function loadDay(d, pickHour) {
-  const r = await api('/api/rec/day?d=' + d);
+  const [r, ev] = await Promise.all([api('/api/rec/day?d=' + d), api('/api/rec/events?d=' + d).catch(() => null)]);
   rec.day = d; rec.spans = r.spans; rec.nowMs = r.now_ms;
+  rec.events = ev ? ev.events.map(([id, label, s, e, score]) => ({ id, label, s, e, score, cat: CAT[label] || 'motion' })) : [];
+  rec.detector = ev ? ev.detector : null;
+  $('ev').hidden = !ev;                                          // no detector installed: no Activity section
+  drawEvents();
   $('days').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.day === d)));
   if (pickHour || rec.hour == null || Math.floor(rec.hour / DAY) * 86400 !== d) {
     const last = rec.spans.at(-1);
@@ -466,7 +543,7 @@ async function loadDay(d, pickHour) {
   drawDay();
   if (!rec.spans.length) $('rec-date').textContent = 'No recordings that day';
 }
-function setHour(h) { rec.hour = h; $('hour-cap').textContent = fmtD.format(h) + ' · ' + fmtH.format(h) + '–' + fmtH.format(h + H); drawHour(); drawDay(); }
+function setHour(h) { rec.hour = h; $('hour-cap').textContent = fmtD.format(h) + ', ' + fmtH.format(h) + '–' + fmtH.format(h + H); drawHour(); drawDay(); }
 
 const el$ = (cls, css) => Object.assign(document.createElement('div'), { className: cls, style: css || '' });
 function paint(bar, from, len, ticks) {
@@ -476,6 +553,10 @@ function paint(bar, from, len, ticks) {
   for (const [s, e] of rec.spans) if (e > from && s < from + len)
     kids.push(el$('span', `left:${pct(Math.max(s, from))};width:calc(${pct(Math.min(e, from + len))} - ${pct(Math.max(s, from))})`));
   if (rec.nowMs < from + len) kids.push(el$('now', `left:${pct(Math.max(rec.nowMs, from))}`));
+  const shown = shownEvents();                                   // motion underneath, then objects on top
+  for (const ev of [...shown.filter(e => e.cat === 'motion'), ...shown.filter(e => e.cat !== 'motion')])
+    if (ev.e > from && ev.s < from + len)
+      kids.push(el$('evm c-' + ev.cat, `left:${pct(Math.max(ev.s, from))};width:calc(${pct(Math.min(ev.e, from + len))} - ${pct(Math.max(ev.s, from))})`));
   return kids;
 }
 function axis(box, from, len, marks, fmt) {
@@ -484,15 +565,59 @@ function axis(box, from, len, marks, fmt) {
 }
 function drawDay() {
   if (rec.day == null) return;
-  const from = rec.day * 1000, ticks = [...Array(8)].map((_, i) => from + i * 3 * H);
-  const kids = paint($('tl-day'), from, DAY, ticks.slice(1));
-  if (rec.hour != null) kids.push(el$('zoom', `left:${((rec.hour - from) / DAY * 100).toFixed(3)}%;width:${(100 / 24).toFixed(3)}%`));
-  kids.push(el$('head'), el$('hover'), el$('tip'));
-  $('tl-day').replaceChildren(...kids);
-  const every = $('tl-day').clientWidth < 520 ? 2 : 1;           // phones: label every 6 h
-  axis($('ax-day'), from, DAY, ticks.filter((_, i) => i % every === 0), t => fmtH.format(t).replace(/\s/g, '').toLowerCase());
+  const from = rec.day * 1000, box = $('hours');
+  if (box.dataset.day !== String(rec.day)) {                      // build the two reels once per day (keeps keyboard focus)
+    box.dataset.day = rec.day;
+    box.replaceChildren(...['AM', 'PM'].map((half, r) => {
+      const reel = el$('reel'), cells = el$('cells');
+      reel.append(Object.assign(el$('half'), { textContent: half }), cells);
+      for (let i = 0; i < 12; i++) {
+        const h = from + (r * 12 + i) * H;
+        const b = Object.assign(document.createElement('button'), { type: 'button', className: 'cell' });
+        b.dataset.h = h;
+        const lbl = el$('lbl'); lbl.append(String(i === 0 ? 12 : i), el$('dots'));
+        b.append(lbl, el$('mini'));
+        b.onclick = () => selectHour(h, true);
+        cells.append(b);
+      }
+      return reel;
+    }));
+  }
+  const shown = shownEvents();
+  const count = (h, cat) => shown.filter(e => e.cat === cat && e.s < h + H && e.e > h).length;
+  box.querySelectorAll('.cell').forEach(b => {
+    const h = +b.dataset.h;
+    const got = rec.spans.reduce((a, [s, e]) => a + Math.max(0, Math.min(e, h + H) - Math.max(s, h)), 0);
+    b.disabled = h > rec.nowMs;                                    // hours still to come
+    b.classList.toggle('empty', !got);
+    b.setAttribute('aria-pressed', String(h === rec.hour));
+    const cats = ['people', 'vehicles', 'animals'].filter(c => count(h, c));
+    b.querySelector('.dots').replaceChildren(...cats.map(c => el$('dot c-' + c)));
+    const mini = b.querySelector('.mini'); mini.replaceChildren(...paint(mini, h, H, []), el$('head'));
+    const pct = Math.min(100, Math.round(got / Math.min(H, Math.max(1, rec.nowMs - h)) * 100));
+    b.setAttribute('aria-label', fmtH.format(h) + (b.disabled ? ', not yet' : got ? `, ${pct}% recorded` : ', nothing recorded') +
+      cats.map(c => `, ${count(h, c)} ${count(h, c) === 1 ? { people: 'person', vehicles: 'vehicle', animals: 'animal' }[c] : c}`).join(''));
+  });
+  navButtons();
   drawHeads();
 }
+// pick an hour (tile, ‹ ›, or an event); play from its first footage unless something in it is already playing
+function selectHour(h, play) {
+  setHour(h);
+  if (!play) return;
+  const p = curPos();
+  if (p != null && p >= h && p < h + H && !rec.paused) return;
+  const first = rec.spans.find(([s, e]) => e > h && s < h + H);
+  if (first) recPlay(Math.max(first[0], h)); else toast('Nothing recorded in that hour');
+}
+function navButtons() {
+  if (rec.day == null || rec.hour == null) return;
+  const from = rec.day * 1000;
+  $('h-prev').disabled = rec.hour <= from;
+  $('h-next').disabled = rec.hour + H >= from + DAY || rec.hour + H > rec.nowMs;
+}
+$('h-prev').addEventListener('click', () => selectHour(rec.hour - H, true));
+$('h-next').addEventListener('click', () => selectHour(rec.hour + H, true));
 function drawHour() {
   if (rec.hour == null) return;
   const from = rec.hour, ticks = [...Array(6)].map((_, i) => from + i * 10 * 60e3);
@@ -503,7 +628,11 @@ function drawHour() {
 }
 function drawHeads() {
   const p = curPos();
-  for (const [id, from, len] of [['tl-day', (rec.day ?? 0) * 1000, DAY], ['tl-hour', rec.hour ?? 0, H]]) {
+  $('hours').querySelectorAll('.cell .head').forEach(n => {
+    const h = +n.closest('button').dataset.h, x = p == null ? -1 : (p - h) / H;
+    n.style.display = x >= 0 && x < 1 ? 'block' : 'none'; if (x >= 0 && x < 1) n.style.left = (x * 100).toFixed(2) + '%';
+  });
+  for (const [id, from, len] of [['tl-hour', rec.hour ?? 0, H]]) {
     const h = $(id).querySelector('.head'); if (!h) continue;
     const x = p == null ? -1 : (p - from) / len;
     h.style.display = x >= 0 && x <= 1 ? '' : 'none'; h.style.left = (x * 100).toFixed(3) + '%';
@@ -511,8 +640,8 @@ function drawHeads() {
   }
   if (p != null) { $('rec-time').textContent = fmtT.format(p); $('rec-date').textContent = fmtD.format(p); }
 }
-// Timelines: hover shows the time; press-drag-release jumps there. Day bar also moves the hour zoom.
-for (const [id, isDay] of [['tl-day', true], ['tl-hour', false]]) {
+// Hour timeline: hover shows the time; press-drag-release jumps there.
+for (const [id, isDay] of [['tl-hour', false]]) {
   const bar = $(id);
   const at = e => { const r = bar.getBoundingClientRect(); const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
     return { x, t: (isDay ? (rec.day ?? 0) * 1000 : rec.hour ?? 0) + x * (isDay ? DAY : H) }; };
@@ -533,6 +662,71 @@ for (const [id, isDay] of [['tl-day', true], ['tl-hour', false]]) {
   });
   hide();
 }
+
+// ---------- activity (the optional mipc-detect) ----------
+const CAT = { person: 'people', car: 'vehicles', truck: 'vehicles', bus: 'vehicles', motorcycle: 'vehicles', bicycle: 'vehicles',
+              dog: 'animals', cat: 'animals', bird: 'animals', motion: 'motion' };
+const NAME = { person: 'Person', car: 'Car', truck: 'Truck', bus: 'Bus', motorcycle: 'Motorcycle', bicycle: 'Bicycle',
+               dog: 'Dog', cat: 'Cat', bird: 'Bird', motion: 'Motion' };
+const PRE_ROLL = 3000;                                        // start playback a little before the event
+const filters = new Set(JSON.parse(localStorage.getItem('camEvFilter') || '["people","vehicles","animals","motion"]'));
+document.querySelectorAll('.ev-filter input').forEach(i => {
+  i.checked = filters.has(i.value);
+  i.addEventListener('change', () => { i.checked ? filters.add(i.value) : filters.delete(i.value);
+    localStorage.setItem('camEvFilter', JSON.stringify([...filters])); drawEvents(); drawDay(); drawHour(); });
+});
+// Plain motion that overlaps a person/vehicle/animal adds nothing: keep it off the list (it still shows on the bars).
+function shownEvents() { return rec.events.filter(e => filters.has(e.cat)); }
+function listedEvents() {
+  const shown = shownEvents(), obj = shown.filter(e => e.cat !== 'motion');
+  return shown.filter(e => e.cat !== 'motion' || !obj.some(o => o.s < e.e && o.e > e.s));
+}
+const dur = ms => { const s = Math.round(ms / 1000); return s < 60 ? s + ' s' : Math.round(s / 60) + ' min'; };
+function drawEvents() {
+  const all = rec.events, list = listedEvents().slice().reverse();        // newest first
+  const sig = JSON.stringify([rec.day, rec.detector, list.map(e => [e.id, e.e])]);
+  if (sig === drawEvents.sig) return markCurrent();                      // the 30 s refresh: keep scroll position
+  drawEvents.sig = sig;
+  const n = c => all.filter(e => e.cat === c).length;
+  const parts = [[n('people'), 'person', 'people'], [n('vehicles'), 'vehicle', 'vehicles'], [n('animals'), 'animal', 'animals'],
+                 [n('motion'), 'motion', 'motion']].filter(p => p[0]).map(([k, one, many]) => `${k} ${k === 1 ? one : many}`);
+  $('ev-sum').textContent = rec.detector && !rec.detector.running ? 'Detector offline' : parts.join(', ');
+  $('ev-list').replaceChildren(...list.map(ev => {
+    const b = Object.assign(document.createElement('button'), { className: 'ev-card c-' + ev.cat });
+    b.dataset.id = ev.id;
+    b.setAttribute('aria-label', `${NAME[ev.label] || ev.label} at ${fmtT.format(ev.s)}, ${dur(ev.e - ev.s)}`);
+    const img = Object.assign(document.createElement('img'), { src: '/api/rec/thumb?id=' + ev.id, alt: '', loading: 'lazy', decoding: 'async' });
+    img.onerror = () => img.style.visibility = 'hidden';
+    const meta = el$('meta');
+    meta.append(Object.assign(document.createElement('b'), { textContent: NAME[ev.label] || ev.label }),
+                Object.assign(document.createElement('span'), { textContent: `${fmtHM.format(ev.s)}, ${dur(ev.e - ev.s)}` }));
+    b.append(img, meta);
+    b.onclick = () => playEvent(ev);
+    return b;
+  }));
+  const empty = !list.length;
+  $('ev-empty').hidden = !empty;
+  $('ev-empty').textContent = rec.detector && !rec.detector.running ? 'The detector on the Pi is not running, so no new activity is being marked.'
+    : all.length ? 'Nothing of the selected kinds that day.' : 'No activity detected that day.';
+  $('ev-prev').disabled = $('ev-next').disabled = !shownEvents().length;
+  markCurrent();
+}
+function markCurrent() {
+  const p = curPos();
+  const cur = p == null ? null : listedEvents().find(e => p >= e.s - PRE_ROLL - 500 && p <= e.e);
+  $('ev-list').querySelectorAll('.ev-card').forEach(c => c.setAttribute('aria-current', String(!!cur && +c.dataset.id === cur.id)));
+}
+function playEvent(ev) {
+  const h = Math.floor(ev.s / H) * H; if (h !== rec.hour) setHour(h);
+  recPlay(ev.s - PRE_ROLL);
+}
+function stepEvent(dir) {
+  const p = curPos() ?? (dir > 0 ? -Infinity : Infinity), list = listedEvents();
+  const ev = dir > 0 ? list.find(e => e.s - PRE_ROLL > p + 1500) : list.filter(e => e.s - PRE_ROLL < p - 1500).at(-1);
+  if (ev) playEvent(ev); else toast(dir > 0 ? 'No later activity that day' : 'No earlier activity that day');
+}
+$('ev-prev').addEventListener('click', () => stepEvent(-1));
+$('ev-next').addEventListener('click', () => stepEvent(1));
 
 async function setView(view) {
   const on = view === 'rec';
@@ -555,6 +749,7 @@ document.querySelectorAll('input[name=view]').forEach(r => r.addEventListener('c
 setInterval(() => {
   if (!rec.on) return;
   drawHeads();
+  if (!(++rec.tick % 4)) markCurrent();
   // the player reconnects to the same slot by itself when a stream ends or drops; a recording would restart from
   // its first segment, so take over: carry on from where it was, or go live once playback has caught up with now
   if (v.reconnectTID && !rec.busy && !rec.paused) {

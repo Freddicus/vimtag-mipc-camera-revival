@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""mipc-detect (optional): marks activity in the camera's SD-card recordings, so the viewer can show people, vehicles,
+animals and other motion on its timelines and jump between them.
+https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
+
+  go2rtc rtsp://127.0.0.1:8554/<prefix>_sub?video   the camera's sub stream (640x360), resampled to 5 fps
+    -> motion: a background model on a 160x90 grey copy. The camera's on-screen clock (top left) is masked out, and a
+       change over most of the picture (the infrared day/night switch, pan/tilt) resets the model instead of counting.
+    -> only while something moves, at most ~1.5 times a second: YOLOX-tiny (Apache-2.0, COCO classes) on the CPU via
+       onnxruntime. A detection only counts if its box contains moving pixels, so a coat that looks like a person
+       stays quiet.
+    -> events in $STATE_DIRECTORY/events.db, plus a 320x180 JPEG thumbnail per event with the box drawn.
+`mipc-cam serve` reads them for the viewer (/api/rec/events, /api/rec/thumb).
+
+It watches the live stream, so it marks what happens from the moment it runs; it doesn't scan old recordings.
+Times use the camera's convention (local wall time written as if it were UTC, in ms) minus the stream's ~2 s delay,
+so they line up with the recordings. Events older than KEEP_DAYS are deleted. Health: $RUNTIME_DIRECTORY/status.json.
+
+  mipc-detect                 run (systemd: config/systemd/mipc-detect.service)
+  mipc-detect --image FILE    run the object model on one picture and print what it finds
+
+Needs: ffmpeg, and in its venv: numpy, opencv-python-headless, onnxruntime; plus the model file (see the README).
+Configuration: STREAM_PREFIX from /etc/mipc-cam/camera.env; DETECT_MODEL overrides the model path."""
+import json
+import os
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+ort.disable_telemetry_events()   # and the systemd unit allows localhost only
+ort.set_default_logger_severity(3)
+
+def _env(key, default):
+    path = os.environ.get('MIPC_CAM_ENV', '/etc/mipc-cam/camera.env')
+    if key in os.environ:
+        return os.environ[key]
+    try:
+        for line in open(path):
+            line = line.split('#', 1)[0].strip()
+            if line.startswith(key + '='):
+                return line.split('=', 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return default
+
+
+SRC = f"rtsp://127.0.0.1:8554/{_env('STREAM_PREFIX', 'camera')}_sub?video"
+W, H = 640, 360
+MODEL = _env('DETECT_MODEL', '/opt/mipc-detect/yolox_tiny.onnx')
+STATE = os.environ.get('STATE_DIRECTORY', '/var/lib/mipc-detect')
+RUN = os.environ.get('RUNTIME_DIRECTORY', '/run/mipc-detect')
+DB = os.path.join(STATE, 'events.db')
+THUMBS = os.path.join(STATE, 'thumbs')
+KEEP_DAYS = 21
+LATENCY_MS = 2000          # camera -> Pi stream delay: an event seen now happened this long ago on the recording
+
+# COCO classes worth a marker, grouped the way the viewer filters them
+LABELS = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck',
+          14: 'bird', 15: 'cat', 16: 'dog'}
+MIN_CONF = {'person': 0.50}
+DEFAULT_CONF = 0.55
+
+MW, MH = 160, 90           # motion grid
+OSD = (0, 0, int(MW * 0.32), int(MH * 0.08))    # x0, y0, x1, y1: the date/time overlay
+MOTION_MIN = 0.003         # share of the (unmasked) grid that must change ...
+MOTION_GLOBAL = 0.45       # ... but this much at once is lighting/IR/pan-tilt, not something moving
+MOTION_FRAMES = 3          # consecutive moving frames before it counts (IR noise is single-frame)
+DETECT_EVERY = 0.65        # seconds between model runs while moving
+GAP = {'motion': 8.0}      # seconds of quiet that end an event
+DEFAULT_GAP = 15.0
+MIN_MOTION_SECS = 1.5      # shorter motion-only blips are dropped
+SAVE_EVERY = 5.0           # throttle DB/thumbnail writes per event (the Pi boots from an SD card)
+STALL = 20.0               # no frame for this long -> restart ffmpeg
+
+
+def local_ms():
+    return int((time.time() + time.localtime().tm_gmtoff) * 1000)
+
+
+# ---------- object model ----------
+class Detector:
+    def __init__(self):
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 2          # leave the other cores to go2rtc and the web server
+        so.inter_op_num_threads = 1
+        self.s = ort.InferenceSession(MODEL, so, providers=['CPUExecutionProvider'])
+        self.inp = self.s.get_inputs()[0].name
+        self.S = self.s.get_inputs()[0].shape[2]
+        g, st = [], []
+        for stride in (8, 16, 32):
+            n = self.S // stride
+            yv, xv = np.meshgrid(np.arange(n), np.arange(n), indexing='ij')
+            g.append(np.stack((xv, yv), 2).reshape(-1, 2))
+            st.append(np.full((n * n, 1), stride))
+        self.grid, self.stride = np.concatenate(g).astype(np.float32), np.concatenate(st).astype(np.float32)
+
+    def __call__(self, img):
+        """[(label, conf, (x0, y0, x1, y1)), ...] in img pixels."""
+        S = self.S
+        r = min(S / img.shape[0], S / img.shape[1])
+        pad = np.full((S, S, 3), 114, np.uint8)
+        rs = cv2.resize(img, (int(img.shape[1] * r), int(img.shape[0] * r)), interpolation=cv2.INTER_LINEAR)
+        pad[:rs.shape[0], :rs.shape[1]] = rs
+        x = np.ascontiguousarray(pad.transpose(2, 0, 1)[None], dtype=np.float32)   # YOLOX >= 0.1.1: raw 0-255 BGR
+        o = self.s.run(None, {self.inp: x})[0][0]
+        xy = (o[:, :2] + self.grid) * self.stride
+        wh = np.exp(o[:, 2:4]) * self.stride
+        sc = o[:, 4:5] * o[:, 5:]
+        cls, conf = sc.argmax(1), sc.max(1)
+        keep = conf >= min(min(MIN_CONF.values()), DEFAULT_CONF)
+        keep &= np.isin(cls, list(LABELS))
+        if not keep.any():
+            return []
+        xy, wh, cls, conf = xy[keep], wh[keep], cls[keep], conf[keep]
+        boxes = np.concatenate([xy - wh / 2, wh], 1) / r                  # x, y, w, h
+        out = []
+        for c in np.unique(cls):
+            m = cls == c
+            idx = cv2.dnn.NMSBoxes(boxes[m].tolist(), conf[m].tolist(), 0.0, 0.45)
+            for i in np.array(idx).flatten():
+                lab = LABELS[int(c)]
+                p = float(conf[m][i])
+                if p < MIN_CONF.get(lab, DEFAULT_CONF):
+                    continue
+                bx, by, bw, bh = boxes[m][i]
+                out.append((lab, p, (max(0, int(bx)), max(0, int(by)),
+                                     min(img.shape[1], int(bx + bw)), min(img.shape[0], int(by + bh)))))
+        return out
+
+
+# ---------- storage ----------
+def db_open():
+    os.makedirs(THUMBS, exist_ok=True)
+    c = sqlite3.connect(DB, isolation_level=None, timeout=5)
+    c.execute('''CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY, label TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+        score REAL NOT NULL, thumb TEXT)''')
+    c.execute('CREATE INDEX IF NOT EXISTS events_start ON events(start_ms)')
+    return c
+
+
+def prune(c):
+    cut = local_ms() - KEEP_DAYS * 86400e3
+    for (t,) in c.execute('SELECT thumb FROM events WHERE end_ms < ? AND thumb IS NOT NULL', (cut,)).fetchall():
+        try:
+            os.unlink(os.path.join(THUMBS, t))
+        except FileNotFoundError:
+            pass
+    c.execute('DELETE FROM events WHERE end_ms < ?', (cut,))
+
+
+def thumb(frame, box):
+    t = cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA)
+    if box:
+        x0, y0, x1, y1 = (v // 2 for v in box)
+        cv2.rectangle(t, (x0, y0), (x1, y1), (71, 194, 255), 2)        # the viewer's amber (BGR)
+    return cv2.imencode('.jpg', t, [cv2.IMWRITE_JPEG_QUALITY, 72])[1].tobytes()
+
+
+class Event:
+    def __init__(self, label, t, score, frame, box):
+        self.label, self.start, self.last, self.score = label, t, t, score
+        self.frame, self.box = frame, box
+        self.id = None
+        self.dirty, self.saved_at, self.thumb_dirty = True, 0.0, True
+
+
+class Tracker:
+    """One open event per label; quiet for GAP seconds closes it."""
+    def __init__(self, c):
+        self.c, self.open = c, {}
+
+    def hit(self, label, t, score, frame, box=None):
+        e = self.open.get(label)
+        if e and t - e.last > GAP.get(label, DEFAULT_GAP) * 1000:
+            self.close(label)
+            e = None
+        if e is None:
+            self.open[label] = Event(label, t, score, frame.copy(), box)
+            return
+        e.last = t
+        e.dirty = True
+        if score > e.score:
+            e.score, e.frame, e.box, e.thumb_dirty = score, frame.copy(), box, True
+
+    def tick(self, t, force=False):
+        for label, e in list(self.open.items()):
+            if t - e.last > GAP.get(label, DEFAULT_GAP) * 1000:
+                self.close(label)
+            elif e.dirty and (force or time.monotonic() - e.saved_at > SAVE_EVERY):
+                self.save(e)
+
+    def close(self, label):
+        e = self.open.pop(label)
+        if label == 'motion' and e.last - e.start < MIN_MOTION_SECS * 1000:
+            return                                   # a blip: never saved (save() waits for MIN_MOTION_SECS)
+        self.save(e)
+
+    def save(self, e):
+        if e.label == 'motion' and e.last - e.start < MIN_MOTION_SECS * 1000:
+            return                                   # not worth a write yet
+        s, end = e.start - LATENCY_MS, e.last - LATENCY_MS + 1000
+        if e.id is None:
+            e.id = self.c.execute('INSERT INTO events (label, start_ms, end_ms, score) VALUES (?, ?, ?, ?)',
+                                  (e.label, s, end, round(e.score, 3))).lastrowid
+        else:
+            self.c.execute('UPDATE events SET end_ms = ?, score = ? WHERE id = ?', (end, round(e.score, 3), e.id))
+        if e.thumb_dirty:
+            name = f'{e.id}.jpg'
+            tmp = os.path.join(THUMBS, name + '.tmp')
+            with open(tmp, 'wb') as f:
+                f.write(thumb(e.frame, e.box))
+            os.replace(tmp, os.path.join(THUMBS, name))
+            self.c.execute('UPDATE events SET thumb = ? WHERE id = ?', (name, e.id))
+            e.thumb_dirty = False
+        e.dirty, e.saved_at = False, time.monotonic()
+
+    def close_all(self):
+        for label in list(self.open):
+            self.close(label)
+
+
+# ---------- motion ----------
+class Motion:
+    def __init__(self):
+        self.mask = np.full((MH, MW), 255, np.uint8)
+        x0, y0, x1, y1 = OSD
+        self.mask[y0:y1, x0:x1] = 0
+        self.area = int((self.mask > 0).sum())
+        self.reset()
+
+    def reset(self):
+        self.bg = cv2.createBackgroundSubtractorMOG2(history=150, varThreshold=28, detectShadows=False)
+        self.warm, self.run = 15, 0
+
+    def __call__(self, frame):
+        """(moving?, fraction, motion mask at MW x MH or None)"""
+        g = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(frame, (MW, MH), interpolation=cv2.INTER_AREA),
+                                          cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        fg = self.bg.apply(g)
+        if self.warm:
+            self.warm -= 1
+            return False, 0.0, None
+        fg = cv2.morphologyEx(cv2.bitwise_and(fg, self.mask), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        frac = int((fg > 0).sum()) / self.area
+        if frac > MOTION_GLOBAL:
+            self.reset()                                   # the whole picture changed: relearn, don't report
+            return False, frac, None
+        self.run = self.run + 1 if frac >= MOTION_MIN else 0
+        return self.run >= MOTION_FRAMES, frac, fg
+
+
+def moving_inside(fg, box):
+    if fg is None:
+        return False
+    sx, sy = MW / W, MH / H
+    x0, y0, x1, y1 = box
+    sub = fg[int(y0 * sy):max(int(y0 * sy) + 1, int(y1 * sy)), int(x0 * sx):max(int(x0 * sx) + 1, int(x1 * sx))]
+    return sub.size > 0 and (sub > 0).sum() >= max(3, 0.02 * sub.size)
+
+
+# ---------- main loop ----------
+def ffmpeg():
+    src = os.environ.get('DETECT_SRC', SRC)                  # a file here = test run at real-time speed
+    inp = ['-rtsp_transport', 'tcp', '-i', src] if src.startswith('rtsp:') else ['-re', '-i', src]
+    return subprocess.Popen(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', *inp, '-an',
+                             '-fps_mode', 'passthrough',      # fps=5: the camera sends ~15; 5 is plenty for motion
+                             '-vf', f'fps=5,scale={W}:{H}', '-pix_fmt', 'bgr24', '-f', 'rawvideo', '-'],
+                            stdout=subprocess.PIPE, bufsize=0)
+
+
+def read_frame(p, deadline):
+    need, buf = W * H * 3, bytearray()
+    while len(buf) < need:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+            return None
+        chunk = p.stdout.read(need - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return np.frombuffer(bytes(buf), np.uint8).reshape(H, W, 3)
+
+
+def status(**kw):
+    tmp = os.path.join(RUN, 'status.json.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(kw, f)
+    os.replace(tmp, os.path.join(RUN, 'status.json'))
+
+
+def main():
+    det, motion = Detector(), Motion()
+    c = db_open()
+    prune(c)
+    tr = Tracker(c)
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *a: stop.append(1))
+    last_prune = last_status = time.monotonic()
+    frames = fps_n = 0
+    fps_t, fps, det_ms, last_det, last_frame = time.monotonic(), 0.0, 0, 0.0, 0.0
+    debug = os.environ.get('DETECT_DEBUG')
+    print('mipc-detect: started', flush=True)
+    while not stop:
+        p = ffmpeg()
+        motion.reset()
+        try:
+            while not stop:
+                f = read_frame(p, time.monotonic() + STALL)
+                if f is None:
+                    if not stop:
+                        print('mipc-detect: stream stalled or ended, reconnecting', flush=True)
+                    break
+                now, t = time.monotonic(), local_ms()
+                last_frame = time.time()
+                frames += 1
+                fps_n += 1
+                moving, frac, fg = motion(f)
+                found = []
+                if moving:
+                    tr.hit('motion', t, frac, f)
+                    if now - last_det >= DETECT_EVERY:
+                        last_det = now
+                        t0 = time.monotonic()
+                        found = det(f)
+                        det_ms = int((time.monotonic() - t0) * 1000)
+                        for lab, p_, box in found:
+                            if moving_inside(fg, box):
+                                tr.hit(lab, t, p_, f, box)
+                if debug and (frac >= MOTION_MIN or found):
+                    print(f'frac={frac:.4f} moving={moving} found={[(l, round(s, 2)) for l, s, _ in found]}', flush=True)
+                tr.tick(t)
+                if now - fps_t >= 10:
+                    fps, fps_n, fps_t = fps_n / (now - fps_t), 0, now
+                if now - last_status >= 5:
+                    last_status = now
+                    status(ok=True, at=int(time.time()), last_frame=int(last_frame), fps=round(fps, 1),
+                           detect_ms=det_ms, open=sorted(tr.open), frames=frames)
+                if now - last_prune > 3600:
+                    last_prune = now
+                    prune(c)
+        finally:
+            p.kill()
+            p.wait()
+        tr.tick(local_ms(), force=True)
+        if not stop:
+            status(ok=False, at=int(time.time()), last_frame=int(last_frame), fps=0, detect_ms=det_ms, open=[], frames=frames)
+            time.sleep(5)
+    tr.close_all()
+    print('mipc-detect: stopped', flush=True)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--image':
+        img = cv2.imread(sys.argv[2])
+        d = Detector()
+        t0 = time.monotonic()
+        r = d(img)
+        print(f'{(time.monotonic() - t0) * 1000:.0f} ms', [(l, round(p, 2), b) for l, p, b in r])
+    else:
+        main()

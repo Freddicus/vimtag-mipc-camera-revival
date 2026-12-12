@@ -62,13 +62,18 @@ it produces garbage without raising an error. Decode with the camera's alphabet.
   - Flag set: one varint follows, a delta added `count` times (a run of evenly spaced values).
   - Flag clear: `count` varints follow, each a delta from the previous value.
 - Stop once you have `record_num` values, even in the middle of a block.
+- Sums are **unsigned 64-bit and wrap**. A step backwards is stored as 2^64 minus the step. In Python, whose
+  integers never overflow, mask every sum with `& (2**64 - 1)`. Otherwise the IDs go wrong from the second
+  recording file of the day on (see below), and the camera refuses to play those segments.
 
 `list_day()` and `_column()` in `bin/mipc-cam` implement exactly this. They're ported from the camera page's own
 JavaScript.
 
 ### What a segment is
 
-Segment `i` is the token `"<serial>_<cid>_<sid>"`, spanning `stm[i]` to `etm[i]`. Recordings are cut into
+Segment `i` is the token `"<serial>_<cid>_<sid>"`, spanning `stm[i]` to `etm[i]`. `cid` numbers the camera's
+recording files and `sid` the segments inside one, starting again at 0 in each new file. A quiet scene in daylight
+fits hours in one file; noisy infrared video at night fills one in about 15 minutes. Recordings are cut into
 **8-second segments**. With continuous recording they follow each other with gaps of about 10–110 ms; the camera's page
 treats anything up to 16 seconds apart as one clip.
 

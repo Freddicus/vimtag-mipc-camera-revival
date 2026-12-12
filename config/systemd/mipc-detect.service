@@ -1,0 +1,35 @@
+# /etc/systemd/system/mipc-detect.service (optional): activity markers for the recordings timeline
+[Unit]
+Description=mipc-detect: motion and object detection on the camera's sub stream
+After=go2rtc.service
+Wants=go2rtc.service
+
+[Service]
+User=mipccam
+Group=mipccam
+ExecStart=/opt/mipc-detect/venv/bin/python -I /usr/local/bin/mipc-detect
+Restart=always
+RestartSec=10
+# a background job: keep out of the way of video and the web server
+Nice=10
+CPUQuota=150%
+MemoryMax=700M
+# events.db + thumbnails (read by mipc-cam serve, same user) and status.json
+StateDirectory=mipc-detect
+StateDirectoryMode=0750
+RuntimeDirectory=mipc-detect
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# it only ever talks to go2rtc on this machine (this also stops onnxruntime's telemetry)
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

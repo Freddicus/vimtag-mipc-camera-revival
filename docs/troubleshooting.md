@@ -34,6 +34,19 @@ sudo -u mipccam mipc-cam day 2026-12-11         # recorded spans that day
 - The camera labels recordings with its own clock. If the camera's clock is far from the server's, the timeline's
   "now" and the recordings won't line up. Set the camera's time zone and clock in the vendor app.
 
+## Recordings: only the first part of the day plays
+
+Older versions of `mipc-cam` decoded the segment IDs wrongly from the camera's second recording file of the day on,
+so everything after it failed with "ccm_replay failed". Update `bin/mipc-cam` and restart `mipc-cam`.
+
+## Recordings: the timeline has gaps
+
+Gaps that look the same on every reload are missing on the card: the camera didn't record then. If they cluster at
+night, around when the camera starts a new recording file, the card may be too slow or failing. A "High Endurance"
+card, made for dashcams and security cameras, is the cheap fix. After swapping cards, reboot the camera (the page's
+Camera card) so it notices the new one. Then format it in the camera, not on a computer: from the vendor app, or
+with `control_storage('format')` from `mipc-camera-client-local`. A Vimtag F130 took a 64 GB card.
+
 ## Recordings play, then stop, or play slower than real time
 
 - The camera's CPU is small. One download plus one or two viewers is comfortable; more than that may stutter.

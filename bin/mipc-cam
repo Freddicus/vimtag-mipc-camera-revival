@@ -9,7 +9,8 @@ https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
                                        token that `serve` wrote to $SLOT_DIR/SLOT, paced to real time
   mipc-cam mp4 TOKEN SECONDS           write SECONDS of SD-card recording from TOKEN to stdout as fragmented MP4
   mipc-cam days | day YYYY-MM-DD       list recording days / one day's recorded spans (debugging)
-  mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN
+  mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN;
+                                       with the optional mipc-detect running it also serves its activity markers
 
 Configuration: /etc/mipc-cam/camera.env (or $MIPC_CAM_ENV), KEY=VALUE lines; see config/camera.env.example.
 Needs: Python 3.9+, ffmpeg, and `pip install mipc-camera-client-local` (an independent client for the camera's
@@ -51,6 +52,8 @@ def _load_cfg():
         'go2rtc_api': get('GO2RTC_API', 'http://127.0.0.1:1984/cam/api'),
         'stream_prefix': get('STREAM_PREFIX', 'camera'),
         'slot_dir': get('SLOT_DIR', '/run/mipc-cam'),
+        'detect_dir': get('DETECT_DIR', '/var/lib/mipc-detect'),
+        'detect_status': get('DETECT_STATUS', '/run/mipc-detect/status.json'),
     }
 
 
@@ -109,8 +112,14 @@ def _num(m, t):
     return v, t + 1 + n
 
 
+U64 = (1 << 64) - 1
+
+
 def _column(s, count):
-    """Port of the page's v(): first value absolute, then blocks of deltas (4-byte count, top bit = one repeated delta)."""
+    """Port of the page's v(): first value absolute, then blocks of deltas (4-byte count, top bit = one repeated delta).
+    Deltas are unsigned 64-bit. Segment IDs restart at 0 in each new recording file, and the camera encodes that step
+    back as 2^64 - x, so sums must wrap like its own uint64 math. Without the wrap, every file after the first gets
+    an ID off by a multiple of 2^64 and the camera refuses to play it ("ccm_replay failed")."""
     m = _mb64(s)
     if not m:
         return []
@@ -124,13 +133,13 @@ def _column(s, count):
             break
         if rep:
             d, t = _num(m, t)
-            out += [out[-1] + d * (k + 1) for k in range(n)][: count - len(out)]
+            out += [(out[-1] + d * (k + 1)) & U64 for k in range(n)][: count - len(out)]
         else:
             for _ in range(n):
                 if len(out) >= count:
                     break
                 d, t = _num(m, t)
-                out.append(out[-1] + d)
+                out.append((out[-1] + d) & U64)
     return out[:count]
 
 
@@ -140,6 +149,28 @@ def segments(sdc):
     if any(len(v) != n for v in col.values()):
         raise ValueError('segment list did not decode')
     return [(col['stm'][i], col['etm'][i], f"{CFG['serial']}_{col['cid'][i]}_{col['sid'][i]}") for i in range(n)]
+
+
+def rec_events(day):
+    """Activity from the optional mipc-detect overlapping one camera-local day: [[id, label, start_ms, end_ms, score]]."""
+    if type(day) is not int or day % 86400:
+        raise ValueError('bad day')
+    try:
+        st = json.load(open(CFG['detect_status']))
+        health = {'running': bool(st.get('ok')) and time.time() - st.get('last_frame', 0) < 60}
+    except (OSError, ValueError):
+        return None, {'running': False}                   # no detector installed
+    try:
+        import sqlite3
+        c = sqlite3.connect(f"file:{CFG['detect_dir']}/events.db?mode=ro", uri=True, timeout=3)
+        try:
+            rows = c.execute('SELECT id, label, start_ms, end_ms, score FROM events WHERE start_ms < ? AND end_ms > ? '
+                             'ORDER BY start_ms', ((day + 86400) * 1000, day * 1000)).fetchall()
+        finally:
+            c.close()
+    except Exception:
+        rows = []
+    return [list(r) for r in rows], health
 
 
 def list_days(c):
@@ -591,7 +622,9 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         if u.path == '/api/rec/download':
             return self.download(q)
-        if u.path not in ('/api/state', '/api/rec/days', '/api/rec/day'):
+        if u.path == '/api/rec/thumb':
+            return self.thumb(q)
+        if u.path not in ('/api/state', '/api/rec/days', '/api/rec/day', '/api/rec/events'):
             return self.reply(404, {'ok': False})
         if not self.allowed('GET'):
             return self.reply(403, {'ok': False})
@@ -601,11 +634,34 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == '/api/rec/days':
                 return self.reply(200, {'ok': True, 'days': with_cam(list_days), 'now_ms': local_now_ms()})
             day = int(q.get('d', [''])[0])
+            if u.path == '/api/rec/events':
+                ev, health = rec_events(day)
+                if ev is None:
+                    return self.reply(404, {'ok': False, 'err': 'mipc-detect is not installed'})
+                return self.reply(200, {'ok': True, 'day': day, 'events': ev, 'detector': health})
             segs = rec_day(day)
             return self.reply(200, {'ok': True, 'day': day, 'spans': spans(segs), 'segments': len(segs),
                                     'now_ms': local_now_ms()})
         except Exception as e:
             return self.fail(e)
+
+    def thumb(self, q):
+        # loaded by an <img>: no custom header possible, but the browser marks it same-origin
+        if self.headers.get('Sec-Fetch-Site') != 'same-origin' or self.headers.get('Origin') not in (None, CFG['origin']):
+            return self.reply(403, {'ok': False})
+        try:
+            n = int(q['id'][0])
+            b = open(f"{CFG['detect_dir']}/thumbs/{n}.jpg", 'rb').read()
+        except (KeyError, ValueError):
+            return self.reply(400, {'ok': False})
+        except OSError:
+            return self.reply(404, {'ok': False})
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/jpeg')
+        self.send_header('Cache-Control', 'private, max-age=60')
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
 
     def download(self, q):
         # a plain link, so the browser streams the file to disk: no custom header, but marked same-origin
