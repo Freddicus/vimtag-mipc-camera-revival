@@ -8,6 +8,9 @@ https://github.com/Freddicus/vimtag-mipc-camera-revival  (MIT)
   mipc-cam replay SLOT {output}        go2rtc exec source for stream <prefix>_recSLOT (1-4): plays the recording
                                        token that `serve` wrote to $SLOT_DIR/SLOT, paced to real time
   mipc-cam mp4 TOKEN SECONDS           write SECONDS of SD-card recording from TOKEN to stdout as fragmented MP4
+  mipc-cam buf FILE TOKEN:START:LEN... fragmented MP4 of recording runs to FILE as fast as the camera sends, each
+                                       run placed at START minus the first START (gaps stay gaps); used by `serve`
+                                       for buffer-ahead playback
   mipc-cam days | day YYYY-MM-DD       list recording days / one day's recorded spans (debugging)
   mipc-cam serve                       HTTP API for the viewer page (settings, pan/tilt, recordings) on $LISTEN;
                                        with the optional mipc-detect running it also serves its activity markers
@@ -54,6 +57,7 @@ def _load_cfg():
         'slot_dir': get('SLOT_DIR', '/run/mipc-cam'),
         'detect_dir': get('DETECT_DIR', '/var/lib/mipc-detect'),
         'detect_status': get('DETECT_STATUS', '/run/mipc-detect/status.json'),
+        'buf_dir': get('BUF_DIR', '/tmp/mipc-cam-buf'),
     }
 
 
@@ -389,6 +393,63 @@ def _pipe(url, ff_args, max_ms=None, paced=False):
     return ff.wait()
 
 
+class _Retimer:
+    """File-like FLV sink for several camera connections in a row: one FLV header, each piece's timestamps moved to
+    its offset in the hour (never backwards), progress on stderr."""
+    def __init__(self, f):
+        self.f, self.header, self.off, self.first, self.floor, self.top, self.done, self.told = f, False, 0, None, 0, 0, 0, 0
+
+    def piece(self, off):
+        self.floor = max(off, self.top + 1) if self.header else off
+        self.off, self.first = off, None
+
+    def write(self, tag):
+        if tag[:3] == b'FLV':
+            if not self.header:
+                self.header = True
+                self.f.write(tag)
+            return
+        d = tag[11:13]
+        seq = (tag[0] == 9 and d[:1] and d[0] & 15 == 7 and d[1:2] == b'\0') or \
+              (tag[0] == 8 and d[:1] and d[0] >> 4 == 10 and d[1:2] == b'\0')
+        ts = int.from_bytes(tag[4:7], 'big') | tag[7] << 24
+        if seq and self.first is None:
+            n = self.floor                                      # codec config: at the start of the piece
+        else:
+            if self.first is None:
+                self.first = ts
+            n = max(self.floor, ts - self.first + self.off)
+        self.top = max(self.top, n)
+        self.f.write(tag[:4] + (n & 0xFFFFFF).to_bytes(3, 'big') + bytes([n >> 24 & 255]) + tag[8:])
+        if self.top - self.told >= 2000:
+            self.told = self.top
+            print(f'P {self.top}', file=sys.stderr, flush=True)
+
+
+def buf_file(path, pieces):
+    origin = pieces[0][1]
+    ff = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'flv', '-i', 'pipe:0',
+                           '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', path],
+                          stdin=subprocess.PIPE, preexec_fn=_die_with_parent)
+    out = _Retimer(ff.stdin)
+    try:
+        for token, start, length in pieces:
+            out.piece(start - origin)
+            url = connect().get_playback_url(token, protocol='rtmp')
+            try:
+                replay_flv(url, out, max_ms=length)
+            except BrokenPipeError:
+                raise                                           # ffmpeg is gone: stop
+            except (EOFError, socket.timeout, ConnectionError) as e:
+                print(f'piece {token} ended early: {type(e).__name__}', file=sys.stderr, flush=True)
+    finally:
+        try:
+            ff.stdin.close()
+        except OSError:
+            pass
+    return ff.wait()
+
+
 # ---------------- HTTP API for the viewer (mipc-cam serve) ----------------
 # Put it behind a reverse proxy that only your LAN can reach (see config/nginx). Every request must carry
 # X-Cam: 1 and come from VIEWER_ORIGIN (same-origin fetches), so other sites can't drive it from a browser.
@@ -562,6 +623,104 @@ def rec_play(t):
     return {'src': f"{CFG['stream_prefix']}_rec{k}", 'start_ms': s[0]}
 
 
+# ---- buffer-ahead playback ----
+BUF_DIR = CFG['buf_dir']            # with PrivateTmp and a tmpfs /tmp: RAM only, gone on restart
+BUF_IDLE = 3600                     # drop the buffer after this long unused
+BUF_BPS = 200_000                   # bytes per second of recording to allow for (measured ~150 kB/s at 1080p)
+
+
+class PlayBuffer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.gen, self.proc, self.used = 0, None, 0.0
+        self.st = None                                   # {id, h, start_ms, end_ms, top_ms, done, ok}
+        os.makedirs(BUF_DIR, exist_ok=True)
+        for f in os.listdir(BUF_DIR):
+            os.unlink(f'{BUF_DIR}/{f}')
+        threading.Thread(target=self.janitor, daemon=True).start()
+
+    def _drop(self):                                     # with the lock held
+        self.gen += 1
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+        self.proc, self.st = None, None
+        for f in os.listdir(BUF_DIR):
+            try:
+                os.unlink(f'{BUF_DIR}/{f}')
+            except OSError:
+                pass
+
+    def start(self, t):
+        if t is None:
+            with self.lock:
+                self._drop()
+            return {'id': None}
+        s0 = seg_at(t)                                   # refreshes today's list when t is past its end
+        h = int(t) // 3600_000 * 3600_000
+        day = h // 86400_000 * 86400
+        segs = [x for x in rec_day(day) if x[1] > t and x[0] < h + 3600_000] or [s0]
+        # runs the camera plays in one go: same recording file (cid), no gap; cut at the end of the hour
+        runs = []
+        for start, end, token in segs:
+            cid = token.split('_')[1]
+            if runs and runs[-1][3] == cid and start - runs[-1][2] <= 2000:
+                runs[-1][2] = end
+            else:
+                runs.append([token, start, end, cid])
+        end_ms = max(runs[0][1] + 1000, min(h + 3600_000, runs[-1][2]))
+        pieces = [(tk, st, min(e, end_ms) - st) for tk, st, e, _ in runs if min(e, end_ms) - st > 500]
+        with self.lock:
+            self._drop()
+            fs = os.statvfs(BUF_DIR)
+            if fs.f_bavail * fs.f_frsize < (end_ms - pieces[0][1]) / 1000 * BUF_BPS + 64e6:
+                raise MemoryError('not enough free memory on the Pi')
+            self.used = time.time()
+            gen = self.gen
+            self.st = {'id': gen, 'h': h, 'start_ms': pieces[0][1], 'end_ms': end_ms, 'top_ms': 0, 'done': False}
+            path = f'{BUF_DIR}/{gen}.mp4'
+            self.proc = subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), 'buf', path,
+                                          *[f'{tk}:{st}:{n}' for tk, st, n in pieces]], stderr=subprocess.PIPE, text=True)
+            threading.Thread(target=self.watch, args=(gen, self.proc), daemon=True).start()
+            return dict(self.st)
+
+    def watch(self, gen, p):
+        for line in p.stderr:
+            if line.startswith('P '):
+                with self.lock:
+                    if gen == self.gen:
+                        self.st['top_ms'] = int(line[2:])
+        p.wait()
+        with self.lock:
+            if gen == self.gen:
+                self.st['done'] = True
+
+    def reader(self, gen):
+        """(path, still_growing) for buffer gen, or (None, None)."""
+        with self.lock:
+            if not self.st or self.st['id'] != gen:
+                return None, None
+            self.used = time.time()
+            return f'{BUF_DIR}/{gen}.mp4', not self.st['done']
+
+    def covering(self, t, dur):
+        with self.lock:
+            st = self.st
+            if st and st['start_ms'] <= t and t + dur * 1000 <= st['start_ms'] + st['top_ms'] - 2000:
+                self.used = time.time()
+                return f'{BUF_DIR}/{st["id"]}.mp4', st['start_ms']
+            return None, None
+
+    def janitor(self):
+        while True:
+            time.sleep(60)
+            with self.lock:
+                if self.st and time.time() - self.used > BUF_IDLE:
+                    self._drop()
+
+
+play_buffer = None                  # created by serve()
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, obj):
         b = json.dumps(obj).encode()
@@ -585,6 +744,8 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b'{}')
 
     def fail(self, e):
+        if isinstance(e, MemoryError):
+            return self.reply(507, {'ok': False, 'err': str(e)})
         if isinstance(e, LookupError) and not isinstance(e, KeyError):
             return self.reply(404, {'ok': False, 'err': str(e)})
         code = 400 if isinstance(e, (ValueError, KeyError, TypeError)) else 502
@@ -613,6 +774,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {'ok': True})
             if u.path == '/api/rec/play':
                 return self.reply(200, {'ok': True} | rec_play(self.body()['t']))
+            if u.path == '/api/rec/buf':
+                return self.reply(200, {'ok': True} | play_buffer.start(self.body().get('t')))
         except Exception as e:
             return self.fail(e)
         return self.reply(404, {'ok': False})
@@ -624,6 +787,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.download(q)
         if u.path == '/api/rec/thumb':
             return self.thumb(q)
+        if u.path == '/api/rec/buf.mp4':
+            return self.buf_file(q)
         if u.path not in ('/api/state', '/api/rec/days', '/api/rec/day', '/api/rec/events'):
             return self.reply(404, {'ok': False})
         if not self.allowed('GET'):
@@ -663,6 +828,48 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
+    def buf_file(self, q):
+        # fetched by the page's own player code; refuse only a request labelled as another site's
+        if self.headers.get('Sec-Fetch-Site') in ('cross-site', 'same-site') or self.headers.get('Origin') not in (None, CFG['origin']):
+            return self.reply(403, {'ok': False})
+        try:
+            gen = int(q['id'][0])
+            path, _ = play_buffer.reader(gen)
+            for _ in range(100):                         # the first bytes come once the camera answers (~1-3 s)
+                if not path or os.path.exists(path):
+                    break
+                time.sleep(0.1)
+                path, _ = play_buffer.reader(gen)
+            f = open(path, 'rb') if path else None
+        except (KeyError, ValueError, OSError):
+            f = None
+        if not f:
+            return self.reply(404, {'ok': False, 'err': 'no such buffer'})
+        self.send_response(200)
+        self.send_header('Content-Type', 'video/mp4')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        with f:
+            try:
+                while True:                              # tail the file until the export has finished
+                    chunk = f.read(262144)
+                    if chunk:
+                        self.wfile.write(chunk)
+                        continue
+                    _, growing = play_buffer.reader(gen)
+                    if growing is None:
+                        return                           # replaced or dropped
+                    if not growing:
+                        if not (chunk := f.read()):
+                            return
+                        self.wfile.write(chunk)
+                        return
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
     def download(self, q):
         # a plain link (so the browser streams it to disk), so no custom header. Browsers don't all label a download
         # link's request same-origin (Safari has sent none or no label), so refuse only one labelled as another site's.
@@ -672,6 +879,9 @@ class Handler(BaseHTTPRequestHandler):
             t, dur = int(q['t'][0]), int(q['dur'][0])
             if not 1 <= dur <= 1800:
                 raise ValueError('1-1800 seconds')
+            path, start = play_buffer.covering(t, dur)
+            if path:
+                return self.download_cached(path, (t - start) / 1000, dur, t)
             s = seg_at(t)
         except Exception as e:
             return self.fail(e)
@@ -700,6 +910,29 @@ class Handler(BaseHTTPRequestHandler):
             _downloads.release()
             self.close_connection = True
 
+    def download_cached(self, path, at, dur, t):
+        # cut from the RAM buffer: no camera involved, about as fast as the network (starts on the keyframe before t)
+        p = subprocess.Popen(['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-ss', f'{at:.3f}', '-i', path,
+                              '-t', str(dur), '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                              '-f', 'mp4', 'pipe:1'], stdout=subprocess.PIPE)
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'video/mp4')
+            name = 'camera-' + time.strftime('%Y-%m-%d-%H%M%S', time.gmtime(t / 1000)) + '.mp4'
+            self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            while chunk := p.stdout.read(65536):
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            if p.poll() is None:
+                p.terminate()
+            p.wait()
+            self.close_connection = True
+
     def log_message(self, *a):
         pass
 
@@ -707,6 +940,8 @@ class Handler(BaseHTTPRequestHandler):
 def serve():
     host, port = CFG['listen'].rsplit(':', 1)
     os.makedirs(SLOT_DIR, exist_ok=True)
+    global play_buffer
+    play_buffer = PlayBuffer()
     print(f'mipc-cam: listening on {host}:{port}', flush=True)
     ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
 
@@ -739,6 +974,14 @@ def main():
         sys.exit(_pipe(url, ['-fflags', '+genpts', '-f', 'flv', '-i', 'pipe:0', '-c', 'copy', '-t', str(secs),
                              '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'],
                        max_ms=secs * 1000 + 2000))
+    elif cmd == 'buf' and len(a) >= 3:
+        pieces = []
+        for x in a[2:]:
+            token, start, length = x.rsplit(':', 2)
+            if not token.startswith(CFG['serial'] + '_') or not 0 < int(length) <= 3600_000 or (pieces and not 0 <= int(start) - pieces[0][1] < 3600_000):
+                sys.exit('bad piece')
+            pieces.append((token, int(start), int(length)))
+        sys.exit(buf_file(a[1], pieces))
     elif cmd == 'days':
         for d in list_days(connect()):
             print(time.strftime('%Y-%m-%d', time.gmtime(d)))

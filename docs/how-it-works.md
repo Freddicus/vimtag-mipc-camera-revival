@@ -102,7 +102,7 @@ command with `sub_type` `"pause"` stops the flow and `"play"` resumes it. (The o
 
 ### Pacing
 
-For downloads, faster than real time is perfect. `mipc-cam mp4` turns 60 seconds into an MP4 in about 15.
+For downloads and buffer ahead (below), faster than real time is perfect. `mipc-cam mp4` turns 60 seconds into an MP4 in about 15.
 
 For watching, it has to be real time, and the obvious way is wrong. If you read slowly and let TCP back-pressure
 throttle the camera, it ends up sending **slower than real time**, and playback stutters and falls behind. So
@@ -127,6 +127,42 @@ default. So `go2rtc.yaml` declares four fixed playback slots, `camera_rec1`–`c
 
 The page tracks the position as the segment's start plus the video's play time. Skipping means asking for a new
 time, which goes to a fresh slot.
+
+### Buffer ahead
+
+The paced path above keeps 8–20 seconds in hand, so every seek goes back to the camera. With the page's **Buffer
+ahead** switch on, playback skips go2rtc and works like a progressive download instead:
+
+```mermaid
+sequenceDiagram
+    participant P as Page
+    participant S as mipc-cam serve
+    participant B as mipc-cam buf
+    participant C as Camera
+    P->>S: POST /api/rec/buf {t}
+    S->>B: start: runs from t to the end of t's hour
+    S-->>P: {id, h, start_ms}
+    B->>C: ccm_replay + RTMP, one run at a time
+    C-->>B: FLV, ~4-5x real time
+    B->>B: retime into the hour, ffmpeg to fragmented MP4 in /tmp
+    P->>S: GET /api/rec/buf.mp4?id
+    S-->>P: the file so far, then more as it grows
+    P->>P: append to its own MediaSource (1 hour long)
+```
+
+- `serve` splits what's recorded from *t* to the end of that hour into **runs**: stretches of one recording file
+  with no gap. That's because the camera plays on across segments but may not across files.
+- `mipc-cam buf` fetches each run at full speed. It shifts each run's FLV timestamps to the run's start minus the
+  first run's start, so a gap in the recording stays a gap in the file. ffmpeg writes fragmented MP4 to
+  `BUF_DIR` (default `/tmp/mipc-cam-buf`). With the unit's `PrivateTmp` and a tmpfs `/tmp`, that's RAM.
+- `GET /api/rec/buf.mp4` serves the file and keeps reading as it grows, until the export ends.
+- The page reads that stream with `fetch` and appends it to its own `MediaSource` (`ManagedMediaSource` on iPhone).
+  The duration is one hour, and `timestampOffset` places the data within the hour. The browser's own controls
+  then show the hour and how much has loaded, like a video on a slow connection. A seek inside what has loaded
+  plays at once; a seek past it starts a new buffer there, and what's already loaded stays. At a recording gap,
+  the page jumps to the next loaded range.
+- One buffer at a time. A new one replaces it, and it's dropped when the page leaves, the switch goes off, or
+  after an hour unused. **Save clip** cuts from it with `ffmpeg -c copy` when the clip is inside it.
 
 ### Two player quirks the page works around
 

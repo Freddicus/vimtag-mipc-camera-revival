@@ -16,6 +16,9 @@ This project brings the camera back with no cloud and no plugin:
 - **Playback of the camera's own SD-card recordings:** a day picker, the day as two strips of hours (AM and PM)
   that show at a glance what's recorded, a 1-hour timeline, skip and pause, and **Save** as MP4. The recordings
   come straight off the card in the camera. Nothing is re-recorded.
+- **Buffer ahead (optional switch):** recordings load the way videos used to on a slow connection. The server
+  pulls from the camera about four times faster than real time into its memory, and the player's own scrubber
+  shows the hour filling in ahead of you. Seeking within what has loaded is instant.
 - **Optional activity markers:** a small detector on the server watches the live picture and marks people,
   vehicles, animals and other motion on the timelines, with a thumbnail of each and buttons to jump between them.
   It runs on the CPU and stays on your network.
@@ -58,6 +61,8 @@ flowchart LR
     P -- "/api/" --> M["mipc-cam serve"]
     G -- "runs: mipc-cam relay / replay" --> C["Camera"]
     M -- "ccm API: settings, recording lists" --> C
+    M -- "buffer ahead: replay at full speed" --> C
+    M -- "growing MP4 (/api/rec/buf.mp4)" --> R[("RAM buffer<br/>(/tmp)")]
     G -- "sub stream" --> D["mipc-detect<br/>(optional)"]
     D -. "events, thumbnails" .-> M
 ```
@@ -65,7 +70,8 @@ flowchart LR
 - **go2rtc** turns the camera's streams into WebRTC and MSE for browsers. To get video, it runs `mipc-cam relay`
   (live) and `mipc-cam replay` (recordings), which talk to the camera.
 - **`mipc-cam serve`** is a small API for the viewer page: settings, pan/tilt and recording lists. It also picks
-  which playback slot plays which recording.
+  which playback slot plays which recording. With **Buffer ahead** on, it pulls the recording itself at full
+  speed into a RAM buffer and streams that to the page instead, with no go2rtc involved.
 - **`mipc-detect`** (optional) watches the sub stream and stores activity events that `mipc-cam serve` hands to
   the page.
 - **nginx** serves the page and passes only a whitelisted part of go2rtc to browsers. go2rtc's full API can add
@@ -174,7 +180,14 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
 - Nothing of the page's sits over the video: it uses the browser's own player controls, including full screen
   and, in Recordings, a scrubber across the selected hour. ← and → skip 30 seconds, Space pauses, F goes full screen.
 - **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
-  faster than real time, so a minute takes about 15 seconds.
+  faster than real time, so a minute takes about 15 seconds. If the clip is already in the buffer (below), it's
+  ready at once.
+- **Buffer ahead**, the switch under the hour bar, loads a recording from the time you pick to the end of that
+  hour as fast as the camera sends, into the server's memory. Playback starts from the buffer within a few
+  seconds, and the player's own scrubber shows how far it has loaded. Seeking within that part is instant;
+  seeking past it starts a new buffer there. One buffer at a time; it's deleted when you leave Recordings,
+  switch it off, or after an hour unused, and a restart clears it. Recordings stay on the camera's card. It
+  needs Media Source Extensions (every current browser, including iPhone Safari).
 - Unmute with the player's speaker button and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
   scrubber across the selected hour (recordings).
 - If playback catches up with the present, the page switches to live.
