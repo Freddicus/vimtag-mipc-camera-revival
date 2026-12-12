@@ -160,10 +160,15 @@ as it does on any video site. Custom controls laid over a video, or a full-scree
 the way of that.
 
 go2rtc's player marks its MSE stream as endless, so iOS's player shows **LIVE** even for a recording. For
-recordings, the page wraps `MediaSource.addSourceBuffer`: it sets the stream's duration to one day (86,400 s) and
-shifts its timestamps (`timestampOffset`) so the position is the time of day. iOS's full-screen player, picture in
-picture and the lock screen then show a scrubber across the day. A seek to a time that isn't loaded yet becomes a
-new request to the camera for that time.
+recordings, the page wraps `MediaSource.addSourceBuffer`: it sets the stream's duration to one hour (3,600 s, the
+hour selected in the page) and shifts its timestamps (`timestampOffset`) so the position is the minute within that
+hour. iOS's full-screen player, picture in picture and the lock screen then show a scrubber across that hour. A
+seek to a time that isn't loaded yet becomes a new request to the camera for that time. When playback runs into
+the next hour, the page selects that hour and reloads there, so the scrubber moves on with it.
+
+The selected hour comes from the time asked for, not from the segment the camera starts with: a segment can begin
+up to about 8 seconds earlier, in the hour before. If it does, the timeline starts at the segment instead, because
+timestamps can't go negative.
 
 go2rtc's player starts on MSE and, when WebRTC connects, swaps the same `<video>` element's source in place. That
 resets the element (its time goes back to 0, and a browser may fire `pause`). The page treats the swap as a stream

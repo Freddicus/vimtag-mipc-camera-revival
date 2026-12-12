@@ -172,11 +172,11 @@ Open the page. **Live** shows the camera, with the pan/tilt pad below it. **Reco
 - With `mipc-detect`, **Activity** lists what it saw that day, newest first. Tap one to play from 3 seconds before
   it. **Prev** and **Next** (or the [ and ] keys) step through them, and the chips choose which kinds show.
 - Nothing of the page's sits over the video: it uses the browser's own player controls, including full screen
-  and, in Recordings, a scrubber across the day. ← and → skip 30 seconds, Space pauses, F goes full screen.
+  and, in Recordings, a scrubber across the selected hour. ← and → skip 30 seconds, Space pauses, F goes full screen.
 - **Save clip** downloads 1, 5, 15 or 30 minutes from the current spot as an MP4. The camera sends about four times
   faster than real time, so a minute takes about 15 seconds.
 - Unmute with the player's speaker button and the OS shows the camera as Now Playing, with play/pause (live) or play/pause, skip and a
-  time-of-day scrubber (recordings).
+  scrubber across the selected hour (recordings).
 - If playback catches up with the present, the page switches to live.
 
 **Is this safe?** Everything stays on your network. The API answers only same-origin requests from your viewer

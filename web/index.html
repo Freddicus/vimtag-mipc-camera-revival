@@ -490,9 +490,13 @@ async function recPlay(t) {
   try {
     const r = await api('/api/rec/play', { t });
     rec.start = r.start_ms; rec.pos = r.start_ms;
-    const d = Math.floor(r.start_ms / DAY) * 86400;
+    // The selected hour comes from the time asked for: the camera's segment can start up to ~8 s earlier, in the
+    // hour before. The native player's timeline covers that hour; its zero is the hour's start, or the segment's
+    // start if that's earlier (timestamps can't go negative).
+    rec.base = Math.floor(t / H) * H; rec.origin = Math.min(rec.base, r.start_ms);
+    const d = Math.floor(t / DAY) * 86400;
     if (d !== rec.day) await loadDay(d);
-    setHour(Math.floor(r.start_ms / H) * H);
+    setHour(rec.base);
     setStream(r.src);
   } catch (e) { toast(e.message === '404' || /no recording/.test(e.message) ? 'Nothing recorded after that time' : 'Playback failed', true); }
   rec.busy = false; drawHeads();
@@ -750,6 +754,10 @@ setInterval(() => {
   if (!rec.on) return;
   drawHeads();
   if (!(++rec.tick % 4)) markCurrent();
+  if (!rec.busy && !rec.paused && rec.base != null) {
+    const p = curPos();
+    if (p != null && p >= rec.base + H) recPlay(p);                  // into the next hour: select it, scrub within it
+  }
   // the player reconnects to the same slot by itself when a stream ends or drops; a recording would restart from
   // its first segment, so take over: carry on from where it was, or go live once playback has caught up with now
   if (v.reconnectTID && !rec.busy && !rec.paused) {
@@ -803,16 +811,17 @@ function syncMedia() {
     act('play', userPlay); act('pause', userPause);
     act('seekbackward', rec.on ? d => skip(-(d.seekOffset || 30)) : null);
     act('seekforward', rec.on ? d => skip(d.seekOffset || 30) : null);
-    act('seekto', rec.on ? d => { if (rec.day != null) recPlay(rec.day * 1000 + d.seekTime * 1000); } : null);
+    act('seekto', rec.on ? d => { if (rec.origin != null) recPlay(Math.max(rec.base, rec.origin + d.seekTime * 1000)); } : null);
   }
   try {
     if (!rec.on) ms.setPositionState();       // live: no scrubber
     else {
       const p = curPos();
-      if (p != null && rec.day != null && Math.abs(p - lastPos) > 900) {
+      if (p != null && rec.origin != null && Math.abs(p - lastPos) > 900) {
         lastPos = p;
-        ms.setPositionState({ duration: 86400, playbackRate: paused ? 0 : 1,
-          position: Math.min(86400, Math.max(0, (p - rec.day * 1000) / 1000)) });
+        const len = (rec.base + H - rec.origin) / 1000;
+        ms.setPositionState({ duration: len, playbackRate: paused ? 0 : 1,
+          position: Math.min(len, Math.max(0, (p - rec.origin) / 1000)) });
       }
     }
   } catch (e) {}
@@ -849,9 +858,10 @@ function inPip() {
 
 // ---------- a real timeline in the OS's own player ----------
 // go2rtc's player marks its MSE stream endless (duration = Infinity), so Safari's native player shows LIVE. For a
-// recording, make it one day long instead and shift its timestamps to the time of day: iOS's full-screen player,
-// picture in picture and the lock screen then show a scrubber across the day. Seeks they make outside what's
-// loaded are turned into a new request to the camera (below).
+// recording, make it one hour long instead (the hour being played, like the hour bar) and shift its timestamps to
+// the minute of that hour: iOS's full-screen player, picture in picture and the lock screen then show a scrubber
+// across the selected hour only. Seeks they make outside what's loaded become a new request to the camera (below),
+// and playback that runs into the next hour selects that hour and reloads there, so the scrubber moves on with it.
 // iPhone Safari has only ManagedMediaSource (no MediaSource); iPad/Mac have both, sharing one prototype. Patch the
 // prototype that actually owns addSourceBuffer/duration, once, and never let this break the rest of the page.
 try {
@@ -865,21 +875,22 @@ try {
     const addSB = pa.addSourceBuffer, dur = Object.getOwnPropertyDescriptor(pd, 'duration');
     pa.addSourceBuffer = function (type) {
       const sb = addSB.call(this, type);
-      if (rec.on && rec.start != null && rec.day != null) {
-        try { sb.timestampOffset = (rec.start - rec.day * 1000) / 1000; } catch (e) {}
+      if (rec.on && rec.start != null && rec.origin != null) {
+        const len = (rec.base + H - rec.origin) / 1000;
+        try { sb.timestampOffset = (rec.start - rec.origin) / 1000; } catch (e) {}
         Object.defineProperty(this, 'duration', { configurable: true, get() { return dur.get.call(this); },
-          set(d) { dur.set.call(this, d === Infinity ? 86400 : d); } });
-        try { dur.set.call(this, 86400); } catch (e) {}
+          set(d) { dur.set.call(this, d === Infinity ? len : d); } });
+        try { dur.set.call(this, len); } catch (e) {}
       }
       return sb;
     };
   }
 } catch (e) { console.warn('day timeline hook', e); }
 function onNativeSeek(el) {
-  if (!rec.on || rec.busy || !(el.duration > 0 && el.duration < Infinity)) return;
+  if (!rec.on || rec.busy || rec.origin == null || !(el.duration > 0 && el.duration < Infinity)) return;
   const t = el.currentTime, b = el.buffered;
   for (let i = 0; i < b.length; i++) if (t >= b.start(i) && t <= b.end(i)) return;   // already loaded: just play it
-  recPlay(rec.day * 1000 + t * 1000);
+  recPlay(Math.max(rec.base, rec.origin + t * 1000));
 }
 
 if (location.hash === '#recordings') { $('view-rec').checked = true; setView('rec'); }
