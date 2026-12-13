@@ -173,6 +173,9 @@ How the server and page use that:
   there), then onward to the end of the hour. Earlier chunks are fetched only if asked for. A seek in the same
   hour reorders what's left; if no worker is free for the chunk needed now, the one fetch farthest away is
   stopped. Nothing fetched is thrown away until another hour is chosen.
+- **The next hour's start.** For a finished hour, the last thing fetched is the next hour's first chunk. When
+  playback runs on into that hour, its buffer starts with that chunk already there, so the switch costs the
+  browser's new player (a second or two) but no camera replay start (3–5 s).
 - **A replay URL from the server's login.** Each chunk's process gets its replay URL from `serve`, which stays
   logged in, instead of logging in itself: about half a second less per chunk.
 - **Retiming and fragments.** `mipc-cam buf` shifts the FLV timestamps so the chunk starts at 0 and gaps stay gaps;
@@ -235,7 +238,8 @@ recordings, the page wraps `MediaSource.addSourceBuffer`: it sets the stream's d
 hour selected in the page) and shifts its timestamps (`timestampOffset`) so the position is the minute within that
 hour. iOS's full-screen player, picture in picture and the lock screen then show a scrubber across that hour. A
 seek to a time that isn't loaded yet becomes a new request to the camera for that time. When playback runs into
-the next hour, the page selects that hour and reloads there, so the scrubber moves on with it.
+the next hour, the page selects that hour and reloads there, so the scrubber moves on with it (the server has
+already fetched that hour's first chunk).
 
 The selected hour comes from the time asked for, not from the segment the camera starts with: a segment can begin
 up to about 8 seconds earlier, in the hour before. If it does, the timeline starts at the segment instead, because

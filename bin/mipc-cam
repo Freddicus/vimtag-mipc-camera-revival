@@ -730,19 +730,21 @@ def prefs_set(b):
 
 # ---- what the viewer page saw (buffer-ahead telemetry, into the journal) ----
 _log_budget = {'t': 0.0, 'n': 0}
+_log_lock = threading.Lock()
 
 
 def page_log(who, b):
     lines = b.get('lines') if isinstance(b, dict) else None
     if not isinstance(lines, list):
         raise ValueError('bad log')
-    now = time.time()
-    if now - _log_budget['t'] > 60:
-        _log_budget.update(t=now, n=0)
-    for x in lines[:40]:
-        if _log_budget['n'] >= 300:                      # at most 300 lines a minute from all pages
-            return
-        _log_budget['n'] += 1
+    lines = lines[:40]
+    with _log_lock:                                      # at most 300 lines a minute from all pages
+        now = time.time()
+        if now - _log_budget['t'] > 60:
+            _log_budget.update(t=now, n=0)
+        n = max(0, min(len(lines), 300 - _log_budget['n']))
+        _log_budget['n'] += n
+    for x in lines[:n]:
         print(f'page {who[:40]}: {str(x)[:400]!r}', file=sys.stderr, flush=True)
 
 
@@ -764,7 +766,8 @@ _SID = re.compile(r'[A-Za-z0-9-]{1,40}')
 
 class _Buf:
     """One page's buffer: its selected hour as chunks, in time order: [{i (id), token, cid, start, len, segs,
-    state (todo/fetching/done/failed), proc, run}]."""
+    state (todo/fetching/done/failed), proc, run}]. A finished hour ends with the next hour's first chunk, marked
+    `next`: fetched last, not shown to the page, and handed to the next hour's buffer when playback gets there."""
     def __init__(self, gen, sid, h, chunks):
         self.gen, self.sid, self.h, self.chunks = gen, sid, h, chunks
         self.t, self.used = h, time.time()
@@ -789,7 +792,8 @@ class _Buf:
         return next((c for c in self.chunks if c['i'] == i), None)
 
     def view(self):
-        return {'id': self.gen, 'h': self.h, 'chunks': [[c['i'], c['start'], c['len'], c['state']] for c in self.chunks]}
+        return {'id': self.gen, 'h': self.h,
+                'chunks': [[c['i'], c['start'], c['len'], c['state']] for c in self.chunks if not c.get('next')]}
 
 
 class PlayBuffer:
@@ -855,6 +859,19 @@ class PlayBuffer:
             c['i'] = self.ids
         return out
 
+    def _carry(self, old, b):
+        """With the lock held: chunks of the new buffer b that the old one (the same page, the hour before) already
+        fetched as its `next` chunk: move the files over, so playing on into the next hour needs no new replay."""
+        got = {(c['token'], c['start'], c['len']): c for c in old.chunks if c.get('next') and c['state'] == 'done'}
+        for c in b.chunks:
+            x = got.get((c['token'], c['start'], c['len']))
+            if x:
+                try:
+                    os.rename(self._path(old, x['i']), self._path(b, c['i']))
+                    c['state'] = 'done'
+                except OSError:
+                    pass
+
     def _split(self, b, t):
         """The camera starts a replay only at a segment (~8 s): split the queued chunk holding t at t's segment, so
         a seek waits for at most one segment before t, not the whole chunk."""
@@ -916,20 +933,36 @@ class PlayBuffer:
         h = t // 3600_000 * 3600_000
         with self.lock:
             b = next((b for b in self.bufs.values() if b.sid == sid), None)
+            old = None
             if b and b.h != h:
-                self._drop(b)
-                b = None
+                old, b = b, None
             if b is None:
                 chunks = self._plan(h)
                 if not chunks:
+                    if old:
+                        self._drop(old)
                     raise LookupError('no recording at or after that time')
+                self.gen += 1
+                nb = _Buf(self.gen, sid, h, chunks)
+                if old:
+                    self._carry(old, nb)
+                    self._drop(old)
                 while len(self.bufs) >= BUF_MAX:
                     self._drop(min(self.bufs.values(), key=lambda x: x.used))
                 if self._free() < BUF_MARGIN + BUF_CHUNK_MS / 1000 * BUF_BPS:
+                    for c in nb.chunks:                  # carried-over files
+                        self._stop(nb, c)
                     raise MemoryError('not enough free memory on the server')
-                self.gen += 1
-                b = self.bufs[self.gen] = _Buf(self.gen, sid, h, chunks)
-            elif b.chunks:                               # today's hour: add what the camera recorded since
+                b = self.bufs[self.gen] = nb
+                if h + 3600_000 <= time.time() * 1000:   # a finished hour: the next one's start, fetched last
+                    try:
+                        nxt = self._plan(h + 3600_000)[:1]
+                    except Exception:                    # (its day's list not to be had: no matter)
+                        nxt = []
+                    for c in nxt:
+                        c['next'] = True
+                    b.chunks += nxt
+            elif b.chunks and not b.chunks[-1].get('next'):   # today's hour: add what the camera recorded since
                 last = b.chunks[-1]
                 b.chunks += self._plan(h, after=last['start'] + last['len'] + 1)
             self._split(b, t)
@@ -1012,7 +1045,7 @@ class PlayBuffer:
             for b in sorted(self.bufs.values(), key=lambda x: -x.used):
                 run = []
                 for c in b.chunks:
-                    if c['start'] + c['len'] <= t:
+                    if c['start'] + c['len'] <= t or c.get('next'):
                         continue
                     if c['state'] != 'done' or (run and c['start'] - (run[-1]['start'] + run[-1]['len']) > 2000) or \
                             (not run and c['start'] > t + 1000):
@@ -1035,6 +1068,10 @@ play_buffer = None                  # created by serve()
 
 
 class Handler(BaseHTTPRequestHandler):
+    # A connection that goes quiet (a phone losing signal mid-request) lets go of its thread after this long. It
+    # counts per read or write, so a long video download is fine as long as it keeps moving.
+    timeout = 30
+
     def reply(self, code, obj):
         b = json.dumps(obj).encode()
         self.send_response(code)
@@ -1223,7 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.wfile.write(b'0\r\n\r\n')
                         return
                     time.sleep(0.2)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
                 pass
 
     def download(self, q):
@@ -1246,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
         p = None
         try:
             secs = dur + (max(0, t - s[0]) + 999) // 1000      # segments start up to 8 s before t
-            p = subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), 'mp4', s[2], str(secs)], stdout=subprocess.PIPE)
+            p = subprocess.Popen([sys.executable, '-I', os.path.abspath(sys.argv[0]), 'mp4', s[2], str(secs)], stdout=subprocess.PIPE)
             name = 'camera-' + time.strftime('%Y-%m-%d-%H%M%S', time.gmtime(s[0] / 1000)) + '.mp4'
             self.send_response(200)
             self.send_header('Content-Type', 'video/mp4')
@@ -1256,7 +1293,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             while chunk := p.stdout.read(65536):
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
         finally:
             if p and p.poll() is None:
@@ -1286,7 +1323,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             while chunk := p.stdout.read(65536):
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
         finally:
             if p.poll() is None:

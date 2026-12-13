@@ -132,6 +132,38 @@ class BufferTest(unittest.TestCase):
         self.assertEqual(list(self.pb.bufs), [a2['id']])
         self.assertEqual(self.pb.start(H0 + 3600_000 + 30_000, 'phone')['id'], a2['id'])   # same hour: kept
 
+    def test_a_finished_hour_fetches_the_next_hours_start_last(self):
+        v = self.pb.start(H0, 'a')
+        b = self.pb.bufs[v['id']]
+        nxt = b.chunks[-1]
+        self.assertTrue(nxt.get('next'))
+        self.assertEqual(nxt['start'], H0 + 3600_000)
+        self.assertEqual(len(v['chunks']), 150)            # the page isn't shown it
+        self.assertEqual(b.order()[-1], len(b.chunks) - 1)
+        self.assertEqual(self.pb.covering(H0 + 3600_000, 10), (None, None))
+
+    def test_playing_into_the_next_hour_keeps_its_fetched_start(self):
+        v = self.pb.start(H0 + 3500_000, 'a')
+        b = self.pb.bufs[v['id']]
+        nxt = b.chunks[-1]
+        nxt['state'] = 'done'
+        with open(self.pb._path(b, nxt['i']), 'wb') as f:
+            f.write(b'video')
+        v2 = self.pb.start(H0 + 3600_000, 'a')
+        b2 = self.pb.bufs[v2['id']]
+        self.assertEqual(b2.chunks[0]['state'], 'done')
+        with open(self.pb._path(b2, b2.chunks[0]['i']), 'rb') as f:
+            self.assertEqual(f.read(), b'video')
+        self.assertEqual(list(self.pb.bufs), [v2['id']])
+
+    def test_the_hour_still_recording_has_no_next_chunk(self):
+        now = int(m.time.time() * 1000) // 3600_000 * 3600_000
+        m.rec_day = fake_day(hour_of_segments(now - 3600_000) + hour_of_segments(now, n=10, cid=2))
+        b = self.pb.bufs[self.pb.start(now + 1000, 'a')['id']]
+        self.assertFalse(any(c.get('next') for c in b.chunks))
+        b = self.pb.bufs[self.pb.start(now - 3600_000, 'b')['id']]
+        self.assertTrue(b.chunks[-1].get('next'))
+
     def test_a_third_page_replaces_the_least_recently_used(self):
         a = self.pb.start(H0, 'a')
         b = self.pb.start(H0, 'b')
@@ -188,6 +220,22 @@ class BufferTest(unittest.TestCase):
         self.assertEqual(len(paths), 3)
         self.assertEqual(start, H0)
         self.assertEqual(self.pb.covering(H0 + 5000, 120), (None, None))
+
+
+class PageLogTest(unittest.TestCase):
+    def test_at_most_300_lines_a_minute_from_many_pages_at_once(self):
+        import contextlib
+        import io
+        import threading
+        m._log_budget.update(t=0.0, n=0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ts = [threading.Thread(target=m.page_log, args=('p', {'lines': ['x'] * 40})) for _ in range(20)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(err.getvalue().count('\n'), 300)
 
 
 class CameraLockTest(unittest.TestCase):
