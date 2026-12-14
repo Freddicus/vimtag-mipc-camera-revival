@@ -958,6 +958,15 @@ async function append(sb, chunk, sig) {
   }
 }
 const ms_end = () => (buf.h + H - buf.o) / 1000;
+// iPhone Safari's fetch stream sometimes stops handing over a response's bytes after the first ~32 KB, though they
+// have all arrived (2026-12-13): no new bytes for STALL ms → stop this fetch; the pump asks for the chunk again.
+const STALL = 10000;
+function readOrStall(rd) {
+  let t;
+  return Promise.race([rd.read(), new Promise((_, rej) => { t = setTimeout(() => rej(new DOMException('no data', 'TimeoutError')), STALL); })])
+    .finally(() => clearTimeout(t));
+}
+const msState = () => `ms=${buf.ms ? buf.ms.readyState : '-'}${buf.ms && 'streaming' in buf.ms ? ' streaming=' + buf.ms.streaming : ''} sb=${buf.sb ? (buf.sb.updating ? 'updating' : 'idle') : '-'}`;
 async function readChunk(c, id) {                       // one chunk from the server into the player (tails it while it loads)
   if ((buf.tries.get(c.i) || 0) >= 6) { buf.failed.add(c.i); return; }   // something's wrong with it: skip, don't loop
   const ctl = buf.ctl = new AbortController(); buf.cur = c;
@@ -974,7 +983,14 @@ async function readChunk(c, id) {                       // one chunk from the se
     const rd = res.body.getReader();
     let head = new Uint8Array(0), first = true;
     for (;;) {
-      const { done, value } = await rd.read();
+      let r;
+      try { r = await readOrStall(rd); }
+      catch (e) {
+        if (e.name !== 'TimeoutError') throw e;
+        how = 'stalled'; tlog('stall', c.i, bytes, first ? 'before init' : 'after init', msState(), vstate());
+        ctl.abort(); rd.cancel().catch(() => {}); break;
+      }
+      const { done, value } = r;
       if (ctl.signal.aborted) { how = 'aborted'; break; }
       if (done) { buf.got.add(c.i); buf.done.add(c.i); how = 'whole'; break; }
       bytes += value.length;
@@ -982,6 +998,7 @@ async function readChunk(c, id) {                       // one chunk from the se
       if (first) {                                      // hold bytes until the init segment is complete
         const h2 = new Uint8Array(head.length + value.length); h2.set(head); h2.set(value, head.length); head = h2;
         const type = codecOf(head); if (!type) continue;
+        tlog('init', c.i, head.length, type.split('"')[1] || type, msState());
         if (!buf.sb) {
           if (!MSC.isTypeSupported(type)) throw new Error('unsupported ' + type);
           buf.sb = buf.ms.addSourceBuffer(type);
