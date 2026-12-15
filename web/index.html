@@ -319,6 +319,8 @@
       <div class="slider"><label for="contrast">Contrast</label><input type="range" id="contrast" min="0" max="100"><output for="contrast"></output></div>
       <div class="slider"><label for="color_saturation">Saturation</label><input type="range" id="color_saturation" min="0" max="100"><output for="color_saturation"></output></div>
       <div class="slider"><label for="sharpness">Sharpness</label><input type="range" id="sharpness" min="0" max="100"><output for="sharpness"></output></div>
+      <div class="row"><label for="wdr">Wide dynamic range (WDR)</label><span class="switch"><input type="checkbox" id="wdr" role="switch"><i></i></span></div>
+      <div class="row"><label for="backlight_comp">Backlight compensation</label><span class="switch"><input type="checkbox" id="backlight_comp" role="switch"><i></i></span></div>
       <div class="row"><label for="flip">Flip 180° (mounted upside down)</label><span class="switch"><input type="checkbox" id="flip" role="switch"><i></i></span></div>
       <div class="row"><span>Light frequency</span>
         <div class="seg" role="radiogroup" aria-label="Light frequency">
@@ -399,6 +401,10 @@ const vid = () => fileMode ? cv : v.querySelector('video');
 
 // ---------- video: WebRTC first, MSE in parallel as the fallback (go2rtc's player keeps whichever wins) ----------
 let src = localStorage.getItem('camSrc') || PFX;
+if (src !== PFX && src !== PFX + '_sub') {             // a saved choice from before this install's streams were named (PFX): neither quality button would match it, so fall back (keep SD only if that was the saved side) and the HD/SD control always shows the live stream
+  src = src.endsWith('_sub') ? PFX + '_sub' : PFX;
+  localStorage.setItem('camSrc', src);
+}
 let cur = src;                                         // stream actually shown (live, or a playback slot)
 v.mode = 'webrtc,mse';
 v.background = false;
@@ -1263,7 +1269,7 @@ sliders.forEach(k => {
   r.addEventListener('input', () => { o.textContent = r.value; });
   r.addEventListener('change', () => set(k, +r.value));        // on release, not on every pixel of the drag
 });
-['flip', 'osd_clock', 'osd_12h', 'osd_week', 'recording'].forEach(k => $(k).addEventListener('change', e => set(k, e.target.checked, e.target)));
+['flip', 'wdr', 'backlight_comp', 'osd_clock', 'osd_12h', 'osd_week', 'recording'].forEach(k => $(k).addEventListener('change', e => set(k, e.target.checked, e.target)));
 document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => set('mode', r.value)));
 document.querySelectorAll('input[name=pf]').forEach(r => r.addEventListener('change', () => set('power_freq', +r.value)));
 $('osd_save').addEventListener('click', () => set('osd_text', $('osd_text').value.trim(), $('osd_save')));
@@ -1288,6 +1294,7 @@ async function load() {
   for (const k of sliders) { const val = k === 'mic' ? s.audio.mic : p[k]; if (val == null) continue;
     $(k).value = val; $(k).nextElementSibling.textContent = val; }
   $('flip').checked = p.flip;
+  $('wdr').checked = p.wdr; $('backlight_comp').checked = p.backlight_comp;
   $('osd_clock').checked = s.overlay.clock; $('osd_12h').checked = s.overlay['12h']; $('osd_week').checked = s.overlay.week;
   $('osd_text').value = s.overlay.text;
   if (s.recording) { $('recording').checked = s.recording.mode === 'continuous'; $('recording').disabled = !s.recording.card;

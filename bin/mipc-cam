@@ -530,12 +530,26 @@ def _osd_text(v):
     return v
 
 
+def _img_flag(key):
+    """Toggle an image-config On/Off sub-mode (e.g. WDR, backlight) that update_imaging's 5-field allowlist won't set."""
+    def apply(c, v):
+        conf = c.get_imaging()
+        sub = dict(conf.get(key) or {})
+        if 'mode' not in sub:
+            raise ValueError(key + ' not available on this camera')
+        sub['mode'] = 'On' if v else 'Off'
+        c.call('ccm_img_set', token='vs0', conf={**conf, key: sub})
+    return apply
+
+
 SETTERS = {
     'mode':             (_one_of('auto', 'day', 'night'), lambda c, v: c.update_imaging(mode=v)),
     'brightness':       (_lvl, lambda c, v: c.update_imaging(brightness=v)),
     'contrast':         (_lvl, lambda c, v: c.update_imaging(contrast=v)),
     'color_saturation': (_lvl, lambda c, v: c.update_imaging(color_saturation=v)),
     'sharpness':        (_lvl, lambda c, v: c.update_imaging(sharpness=v)),
+    'wdr':              (_bool, _img_flag('wide_dynamic_range')),
+    'backlight_comp':   (_bool, _img_flag('backlight_compensation')),
     'flip':             (_bool, lambda c, v: c.set_flip(v)),
     'power_freq':       (_one_of(0, 1), lambda c, v: c.update_misc(power_freq=v)),   # raw firmware value
     'osd_clock':        (_bool, lambda c, v: c.update_osd(date={'date_enable': int(v), 'time_enable': int(v)})),
@@ -607,7 +621,9 @@ def state():
             d['date']['year'], d['date']['mon'], d['date']['day'], d['time']['hour'], d['time']['min'], d['time']['sec'])
         return {
             'picture': {k: img.get(k) for k in ('mode', 'brightness', 'contrast', 'color_saturation', 'sharpness')}
-                       | {'flip': bool(misc.get('flip')), 'power_freq': misc.get('power_freq')},
+                       | {'flip': bool(misc.get('flip')), 'power_freq': misc.get('power_freq'),
+                          'wdr': (img.get('wide_dynamic_range') or {}).get('mode') == 'On',
+                          'backlight_comp': (img.get('backlight_compensation') or {}).get('mode') == 'On'},
             'overlay': {'clock': bool(osd['date'].get('date_enable') or osd['date'].get('time_enable')),
                         '12h': bool(osd['date'].get('enable_12h')), 'week': bool(osd.get('week')),
                         'text': osd.get('text', '') if osd.get('text_enable') else ''},
